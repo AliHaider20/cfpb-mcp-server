@@ -11,6 +11,7 @@ from pathlib import Path
 
 import requests
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
 from rapidfuzz import process, fuzz, utils
 
 logging.basicConfig(level=logging.INFO)
@@ -46,6 +47,10 @@ Choosing a tool:
 
 The dataset holds over 20 million complaints and single companies can account for
 millions, so there is no tool that returns them all.
+
+CFPB has renamed its product categories twice and kept the old names as separate
+values, so `product` is widened automatically to cover every generation of a name.
+When complaint_stats returns `product_note`, say which categories the total covers.
 """
 
 mcp = FastMCP("cfpb", instructions=INSTRUCTIONS)
@@ -93,6 +98,107 @@ def _bucket_keys(field: str) -> list[str]:
             f"{sorted(aggs)}). Delete {_CACHE_FILE} and retry."
         )
     return [b["key"] for b in aggs[field][field]["buckets"]]
+
+
+# CFPB renamed its product taxonomy twice -- values stop appearing in April 2017 and
+# August 2023 -- and kept the retired names as live, separate categories. Filtering on
+# one name alone silently omits the rest: "Credit card" returns 376,063 of 607,733
+# complaints, "Payday loan" 5,528 of 81,435. Every value below widens to its whole
+# group so a count spans all three generations of the name.
+PRODUCT_GROUPS = (
+    ("Credit reporting or other personal consumer reports",
+     "Credit reporting, credit repair services, or other personal consumer reports",
+     "Credit reporting"),
+    ("Credit card", "Credit card or prepaid card"),
+    ("Prepaid card", "Credit card or prepaid card"),
+    ("Checking or savings account", "Bank account or service"),
+    ("Payday loan, title loan, personal loan, or advance loan",
+     "Payday loan, title loan, or personal loan",
+     "Payday loan"),
+    # "Consumer Loan" was split into vehicle and personal loans; a sample is mostly
+    # vehicle loans and leases, so it is grouped here rather than with payday loans.
+    ("Vehicle loan or lease", "Consumer Loan"),
+    ("Money transfer, virtual currency, or money service",
+     "Money transfers", "Virtual currency"),
+)
+
+
+# `issue` was reworded the same way, mostly "my" -> "your" and punctuation, across 179
+# values. These groups are curated rather than matched at runtime: no similarity cutoff
+# separates a rename from a different issue, because "Balance transfer" scores 88.9
+# against "Balance transfer fee" while the genuine rename "Dealing with my lender or
+# servicer" scores 88.6. Merging those two would over-count, which is as wrong as the
+# under-count this fixes. Every pair below was checked by hand against its volume.
+ISSUE_GROUPS = (
+    ("Incorrect information on your report", "Incorrect information on credit report"),
+    ("Improper use of your report", "Improper use of my credit report"),
+    ("Problem with a company's investigation into an existing problem",
+     "Problem with a company's investigation into an existing issue",
+     "Problem with a credit reporting company's investigation into an existing problem"),
+    ("Attempts to collect debt not owed", "Cont'd attempts collect debt not owed"),
+    ("Unable to get your credit report or credit score",
+     "Unable to get credit report/credit score"),
+    ("Dealing with your lender or servicer", "Dealing with my lender or servicer"),
+    ("Account opening, closing, or management", "Managing, opening, or closing account"),
+    ("Charged fees or interest you didn't expect",
+     "Charged fees or interest I didn't expect"),
+    ("Customer service / Customer relations", "Customer service/Customer relations"),
+    ("Overdraft, savings or rewards features", "Overdraft, savings, or rewards features"),
+    ("Problem with an overdraft", "Problem with overdraft"),
+    ("Received a loan you didn't apply for", "Received a loan I didn't apply for"),
+    ("Struggling to pay your loan", "Struggling to repay your loan"),
+    ("Unexpected or other fees", "Unexpected/Other fees"),
+    ("Was approved for a loan, but didn't receive money",
+     "Was approved for a loan, but didn't receive the money"),
+    ("Can't contact lender", "Can't contact lender or servicer"),
+    ("Problem caused by your funds being low", "Problems caused by my funds being low"),
+    ("Credit monitoring or identity theft protection services",
+     "Identity theft protection or other monitoring services"),
+)
+
+VALUE_GROUPS = {"product": PRODUCT_GROUPS, "issue": ISSUE_GROUPS}
+
+
+def _expand_filter(field: str, value: str | list[str] | None) -> tuple[list[str] | None, str | None]:
+    """
+    Widen one or more filter values to their taxonomy groups.
+
+    Returns (values_to_query, note). Rejects an unrecognised value, naming the closest
+    real one: the API answers an unknown product or issue with 0 complaints instead of
+    an error, which reads as a confident "none found".
+    """
+    if value is None:
+        return None, None
+
+    requested = [value] if isinstance(value, str) else list(value)
+    known = _bucket_keys(field)
+
+    for one in requested:
+        if one not in known:
+            best = process.extractOne(
+                one, known, scorer=fuzz.token_set_ratio, processor=utils.default_process
+            )
+            hint = f" Did you mean '{best[0]}'?" if best else ""
+            raise ToolError(
+                f"Unknown {field} '{one}'.{hint} Call valid_filter_values('{field}') "
+                f"for the exact list."
+            )
+
+    values = list(requested)
+    for one in requested:
+        for group in VALUE_GROUPS[field]:
+            if one in group:
+                values += [g for g in group if g not in values]
+
+    added = [v for v in values if v not in requested]
+    if not added:
+        return values, None
+    return values, (
+        f"CFPB has renamed this {field} over the years and kept the old names as "
+        f"separate values. Counted {requested} together with {added}, so the total "
+        f"covers every generation of the name. Filtering on one name alone would have "
+        f"omitted the others."
+    )
 
 KEEP = {"product", "sub_product", "issue", "sub_issue", "company",
         "company_response", "state", "date_received", "complaint_id", "timely", "tags"}
@@ -220,7 +326,7 @@ def valid_filter_values_resource(field: str) -> dict:
 def fetch_complaints(
     search_term: str | None = None,
     field: str = "all",
-    product: str | None = None,
+    product: str | list[str] | None = None,
     sub_product: str | None = None,
     company: str | None = None,
     company_public_response: str | None = None,
@@ -228,7 +334,7 @@ def fetch_complaints(
     company_received_min: str | None = None,
     company_received_max: str | None = None,
     state: str | None = None,
-    issue: str | None = None,
+    issue: str | list[str] | None = None,
     sub_issue: str | None = None,
     zip_code: str | None = None,
     tags: str | None = None,
@@ -249,7 +355,10 @@ def fetch_complaints(
     Args:
         search_term: Full-text search query.
         field: Field to search when search_term is set. Options: 'all', 'company'. Default 'all'.
-        product: Product category (e.g. 'Mortgage', 'Mortgage•FHA mortgage' for subproduct).
+        product: Product category (e.g. 'Mortgage', 'Mortgage•FHA mortgage' for
+            subproduct). Accepts a list. A value that CFPB has renamed over the years
+            is widened to cover its retired names too, so counts are not split across
+            taxonomy generations. An unknown value is rejected rather than returning 0.
         sub_product: Sub-product (e.g. 'Checking account', 'FHA mortgage'). Depends on product.
         company: Company name (e.g. 'BANK OF AMERICA').
         company_public_response: Filter by company public response type.
@@ -276,6 +385,9 @@ def fetch_complaints(
         company, choice = _resolve_company(company)
         if choice:
             return choice
+
+    product, _ = _expand_filter("product", product)
+    issue, _ = _expand_filter("issue", issue)
 
     params = {k: v for k, v in {
         "search_term": search_term,
@@ -313,11 +425,11 @@ def fetch_complaints(
 @mcp.tool
 def complaint_stats(
     search_term: str | None = None,
-    product: str | None = None,
+    product: str | list[str] | None = None,
     sub_product: str | None = None,
     company: str | None = None,
     state: str | None = None,
-    issue: str | None = None,
+    issue: str | list[str] | None = None,
     sub_issue: str | None = None,
     tags: str | None = None,
     company_response: str | None = None,
@@ -351,6 +463,9 @@ def complaint_stats(
         company, choice = _resolve_company(company)
         if choice:
             return choice
+
+    product, product_note = _expand_filter("product", product)
+    issue, issue_note = _expand_filter("issue", issue)
 
     filters = {k: v for k, v in {
         "search_term": search_term,
@@ -390,6 +505,8 @@ def complaint_stats(
         "omitted_breakdowns": [f for f in BREAKDOWN_FIELDS if f in filters],
         "note": "Counts cover every matching complaint. Complaints are unverified "
                 "consumer allegations, not findings of fact.",
+        **({"product_note": product_note} if product_note else {}),
+        **({"issue_note": issue_note} if issue_note else {}),
     }
 
 
@@ -408,6 +525,28 @@ def fetch_complaint_by_id(complaint_id: str) -> dict:
     if not hits:
         return {"error": f"No complaint with id '{complaint_id}'."}
     return hits[0]["_source"]
+
+
+@mcp.prompt
+def company_profile(company: str) -> str:
+    """Complaint profile for one company: volume, top issues, how it responds, and
+    complaint IDs to cite."""
+    return (
+        f"Build a complaint profile for {company!r} from the CFPB database.\n"
+        f"\n"
+        f"1. Resolve the name with find_company. If it returns needs_company_choice, "
+        f"show me the candidates and stop until I pick one -- do not guess.\n"
+        f"2. Use complaint_stats for the volume and the breakdowns. Report the total, "
+        f"the top issues, the top products, and how the company responds.\n"
+        f"3. Use complaint_stats again filtered to roughly the last two years, so I can "
+        f"see whether the pattern is growing or shrinking.\n"
+        f"4. Use fetch_complaints with size=10 to give me complaint IDs I can look up.\n"
+        f"\n"
+        f"State every number from complaint_stats, never by counting rows. If a result "
+        f"carries product_note or issue_note, tell me which categories the total covers, "
+        f"since CFPB renamed them over the years. Complaints are unverified consumer "
+        f"allegations, so attribute them as such and cite the IDs."
+    )
 
 
 if __name__ == "__main__":
