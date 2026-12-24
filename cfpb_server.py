@@ -167,21 +167,27 @@ def find_company(name: str) -> dict:
     """
     Look up how a company is named in the CFPB database, without running a search.
 
-    Returns up to 5 candidates with match scores, best first. Scores are fuzzy string
-    similarity, not confidence that it is the right company: a made-up name containing
-    real words can score 100. Show the candidates to the user and let them choose,
-    then pass the chosen name verbatim as `company` to the search tools.
+    Applies the same rule the search tools use, so the answer does not depend on your
+    judgement: a `resolved` name is safe to use directly, while `needs_confirmation`
+    means you must ask the user which candidate they meant before searching.
+
+    Scores are fuzzy string similarity, not confidence that it is the right company:
+    a made-up name containing real words can score 100, which is why an unclear
+    winner is never picked for you.
 
     Args:
         name: The company name as the user said it (e.g. 'chase bank').
     """
-    candidates = match_company_from_db(name)
-    return {
-        "searched_for": name,
-        "candidates": candidates,
-        "note": "No close names found." if not candidates
-                else "Confirm with the user before treating any of these as the company they meant.",
-    }
+    resolved, choice = _resolve_company(name)
+    if resolved:
+        return {
+            "searched_for": name,
+            "resolved": resolved,
+            "candidates": match_company_from_db(name),
+            "note": f"'{resolved}' is an unambiguous match. Pass it as `company` and do "
+                    f"not ask the user to confirm it.",
+        }
+    return {"searched_for": name, **choice}
 
 
 @mcp.tool

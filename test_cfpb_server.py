@@ -155,11 +155,42 @@ def test_unknown_company_reports_error():
     assert "error" in choice and choice["candidates"] == []
 
 
-def test_find_company_tool_lists_candidates():
+def test_find_company_resolves_a_clear_winner_without_asking():
+    """A 100-vs-80 match must not tell the model to confirm: that is the whole point."""
     _clear_cache()
     with patch("cfpb_server.SESSION.get", side_effect=_mock_get):
         result = cfpb_server.find_company("bank of america")
-    assert result["candidates"][0]["company"] == "BANK OF AMERICA, NATIONAL ASSOCIATION"
+    assert result["resolved"] == "BANK OF AMERICA, NATIONAL ASSOCIATION"
+    assert "needs_company_choice" not in result
+    assert "not ask the user to confirm" in result["note"]
+
+
+def test_find_company_asks_when_candidates_are_close():
+    _clear_cache()
+    two_banks = {"aggregations": {"company": {"company": {"buckets": [
+        {"key": "BANK OF AMERICA, NATIONAL ASSOCIATION"},
+        {"key": "BANK OF AMERICA CORPORATION"}]}}}}
+
+    def _get(url, params=None, timeout=30, **kw):
+        m = MagicMock()
+        m.raise_for_status = MagicMock()
+        m.json.return_value = two_banks
+        return m
+
+    with patch("cfpb_server.SESSION.get", side_effect=_get):
+        result = cfpb_server.find_company("bank of america")
+    assert result["needs_company_choice"] is True
+    assert "resolved" not in result
+    assert len(result["candidates"]) == 2
+
+
+def test_find_company_and_search_tools_agree():
+    """One rule, not two: whatever find_company says, the search tool must do."""
+    _clear_cache()
+    with patch("cfpb_server.SESSION.get", side_effect=_mock_get):
+        lookup = cfpb_server.find_company("bank of america")
+        resolved, choice = cfpb_server._resolve_company("bank of america")
+    assert lookup.get("resolved") == resolved and choice is None
 
 
 STATS_RESPONSE = {
