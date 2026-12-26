@@ -105,6 +105,8 @@ def _bucket_keys(field: str) -> list[str]:
 # one name alone silently omits the rest: "Credit card" returns 376,063 of 607,733
 # complaints, "Payday loan" 5,528 of 81,435. Every value below widens to its whole
 # group so a count spans all three generations of the name.
+BULLET = "\u2022"   # the API joins Parent•Child in one filter value
+
 PRODUCT_GROUPS = (
     ("Credit reporting or other personal consumer reports",
      "Credit reporting, credit repair services, or other personal consumer reports",
@@ -174,18 +176,26 @@ def _expand_filter(field: str, value: str | list[str] | None) -> tuple[list[str]
     known = _bucket_keys(field)
 
     for one in requested:
-        if one not in known:
+        # The API takes a sub-value only as "Parent<bullet>Child", and the aggregations
+        # list parents alone, so only that half can be checked against the vocabulary.
+        parent = one.split(BULLET)[0]
+        if parent not in known:
             best = process.extractOne(
-                one, known, scorer=fuzz.token_set_ratio, processor=utils.default_process
+                parent, known, scorer=fuzz.token_set_ratio,
+                processor=utils.default_process,
             )
             hint = f" Did you mean '{best[0]}'?" if best else ""
             raise ToolError(
-                f"Unknown {field} '{one}'.{hint} Call valid_filter_values('{field}') "
+                f"Unknown {field} '{parent}'.{hint} Call valid_filter_values('{field}') "
                 f"for the exact list."
             )
 
     values = list(requested)
     for one in requested:
+        # shortcut: a bulleted value is not widened, because each retired parent names
+        # its sub-values differently; widen here once that mapping is worked out.
+        if BULLET in one:
+            continue
         for group in VALUE_GROUPS[field]:
             if one in group:
                 values += [g for g in group if g not in values]

@@ -319,6 +319,37 @@ def test_unknown_product_is_rejected_not_silently_zero():
     assert "Mortgage" in str(e.value)  # names the value the caller probably meant
 
 
+def test_bulleted_product_reaches_the_api():
+    """The API takes a sub-product only as "Parent<bullet>Child" and the vocabulary lists
+    parents alone, so validating the whole string would reject the one form that works:
+    product="Mortgage<bullet>FHA mortgage" is 66,693 complaints, "Mortgage" is 471,538."""
+    _clear_cache()
+    value = "Mortgage" + cfpb_server.BULLET + "FHA mortgage"
+    with patch.object(cfpb_server.SESSION, "get", side_effect=_mock_products) as g:
+        cfpb_server.complaint_stats(product=value)
+    assert g.call_args.kwargs["params"]["product"] == [value]
+
+
+def test_bulleted_product_is_not_widened():
+    """A retired parent names its sub-products differently, so widening a bulleted value
+    would send pairs the API has never heard of."""
+    _clear_cache()
+    value = "Credit card" + cfpb_server.BULLET + "General-purpose credit card"
+    with patch.object(cfpb_server.SESSION, "get", side_effect=_mock_products) as g:
+        result = cfpb_server.complaint_stats(product=value)
+    assert g.call_args.kwargs["params"]["product"] == [value]
+    assert "product_note" not in result
+
+
+def test_unknown_parent_is_still_rejected_through_a_bullet():
+    """Splitting on the bullet must not become a way to smuggle a bad parent past."""
+    _clear_cache()
+    with patch.object(cfpb_server.SESSION, "get", side_effect=_mock_products):
+        with pytest.raises(ToolError) as e:
+            cfpb_server.complaint_stats(product="Mortgages" + cfpb_server.BULLET + "FHA")
+    assert "Mortgage" in str(e.value)
+
+
 def test_product_accepts_a_list():
     _clear_cache()
     with patch.object(cfpb_server.SESSION, "get", side_effect=_mock_products) as g:
