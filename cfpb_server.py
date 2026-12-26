@@ -131,12 +131,42 @@ PRODUCT_GROUPS = (
 # against "Balance transfer fee" while the genuine rename "Dealing with my lender or
 # servicer" scores 88.6. Merging those two would over-count, which is as wrong as the
 # under-count this fixes. Every pair below was checked by hand against its volume.
+#
+# Membership is settled by date span, not by similarity. Of the 179 issue values, 88
+# stopped receiving complaints before 2024; a rename shows as a clean handoff where the
+# retired name ends (2017-04, or 2023-08 for the later pass) and its replacement begins.
+# Only 1:1 renames are grouped. The 2017 change also SPLIT categories -- "Loan
+# modification,collection,foreclosure" (112,294) and "Loan servicing, payments, escrow
+# account" (77,308) each became several new issues -- and folding a split into any one
+# successor would over-count. Those stay ungrouped: ~340k complaints reachable only by
+# their retired names, which is a smaller error than attributing them to the wrong issue.
 ISSUE_GROUPS = (
     ("Incorrect information on your report", "Incorrect information on credit report"),
     ("Improper use of your report", "Improper use of my credit report"),
     ("Problem with a company's investigation into an existing problem",
      "Problem with a company's investigation into an existing issue",
-     "Problem with a credit reporting company's investigation into an existing problem"),
+     "Problem with a credit reporting company's investigation into an existing problem",
+     "Credit reporting company's investigation"),
+    ("Problem with the payoff process at the end of the loan", "Payoff process"),
+    ("Other transaction problem", "Other transaction issues"),
+    ("Other service problem", "Other service issues"),
+    ("Problem with cash advance", "Cash advance"),
+    ("Problem adding money", "Adding money"),
+    ("Closing an account", "Closing/Cancelling account"),
+    ("Unauthorized transactions or other transaction problem",
+     "Unauthorized transactions/trans. issues"),
+    ("Can't stop withdrawals from your bank account", "Can't stop charges to bank account"),
+    ("Loan payment wasn't credited to your account", "Payment to acct not credited"),
+    ("Advertising and marketing, including promotional offers", "Advertising and marketing"),
+    ("Confusing or missing disclosures", "Advertising, marketing or disclosures",
+     "Incorrect/missing disclosures or info"),
+    ("Vehicle was repossessed or sold the vehicle",
+     "Lender repossessed or sold the vehicle"),
+    ("Vehicle was damaged or destroyed the vehicle",
+     "Lender damaged or destroyed vehicle"),
+    ("Property was damaged or destroyed property",
+     "Lender damaged or destroyed property"),
+    ("Property was sold", "Lender sold the property"),
     ("Attempts to collect debt not owed", "Cont'd attempts collect debt not owed"),
     ("Unable to get your credit report or credit score",
      "Unable to get credit report/credit score"),
@@ -149,13 +179,15 @@ ISSUE_GROUPS = (
     ("Problem with an overdraft", "Problem with overdraft"),
     ("Received a loan you didn't apply for", "Received a loan I didn't apply for"),
     ("Struggling to pay your loan", "Struggling to repay your loan"),
-    ("Unexpected or other fees", "Unexpected/Other fees"),
+    ("Unexpected or other fees", "Unexpected/Other fees", "Unexpected fees"),
     ("Was approved for a loan, but didn't receive money",
-     "Was approved for a loan, but didn't receive the money"),
+     "Was approved for a loan, but didn't receive the money",
+     "Applied for loan/did not receive money"),
     ("Can't contact lender", "Can't contact lender or servicer"),
     ("Problem caused by your funds being low", "Problems caused by my funds being low"),
     ("Credit monitoring or identity theft protection services",
-     "Identity theft protection or other monitoring services"),
+     "Identity theft protection or other monitoring services",
+     "Credit monitoring or identity protection"),
 )
 
 VALUE_GROUPS = {"product": PRODUCT_GROUPS, "issue": ISSUE_GROUPS}
@@ -337,7 +369,6 @@ def fetch_complaints(
     search_term: str | None = None,
     field: str = "all",
     product: str | list[str] | None = None,
-    sub_product: str | None = None,
     company: str | None = None,
     company_public_response: str | None = None,
     company_response: str | None = None,
@@ -345,7 +376,6 @@ def fetch_complaints(
     company_received_max: str | None = None,
     state: str | None = None,
     issue: str | list[str] | None = None,
-    sub_issue: str | None = None,
     zip_code: str | None = None,
     tags: str | None = None,
     submitted_via: str | None = None,
@@ -365,19 +395,21 @@ def fetch_complaints(
     Args:
         search_term: Full-text search query.
         field: Field to search when search_term is set. Options: 'all', 'company'. Default 'all'.
-        product: Product category (e.g. 'Mortgage', 'Mortgage•FHA mortgage' for
-            subproduct). Accepts a list. A value that CFPB has renamed over the years
-            is widened to cover its retired names too, so counts are not split across
-            taxonomy generations. An unknown value is rejected rather than returning 0.
-        sub_product: Sub-product (e.g. 'Checking account', 'FHA mortgage'). Depends on product.
+        product: Product category (e.g. 'Mortgage'). Accepts a list. To filter by
+            sub-product, join it to its parent with a bullet: 'Mortgage•FHA mortgage'.
+            The API has no separate sub-product parameter. A value that CFPB has renamed
+            over the years is widened to cover its retired names too, so counts are not
+            split across taxonomy generations. An unknown value is rejected rather than
+            returning 0.
         company: Company name (e.g. 'BANK OF AMERICA').
         company_public_response: Filter by company public response type.
         company_response: Filter by company response type.
         company_received_min: Earliest company-received date, ISO format (e.g. '2024-01-01').
         company_received_max: Latest company-received date, ISO format (e.g. '2024-12-31').
         state: Two-letter state code (e.g. 'CA', 'NY').
-        issue: Issue type (e.g. 'Getting a Loan', 'Getting a Loan•Can\'t qualify for a loan' for sub-issue).
-        sub_issue: Sub-issue. Depends on product and issue.
+        issue: Issue type (e.g. 'Getting a loan'). Accepts a list, is widened the same
+            way as product, and takes a sub-issue joined with a bullet:
+            'Getting a loan•Can\'t qualify for a loan'. There is no sub-issue parameter.
         zip_code: Consumer mailing ZIP code (5-digit or 3-digit).
         tags: Consumer tag filter. Options: 'Older American', 'Servicemember'.
         submitted_via: Submission channel. Options: 'Web', 'Phone', 'Referral', 'Postal mail', 'Fax', 'Email'.
@@ -403,7 +435,6 @@ def fetch_complaints(
         "search_term": search_term,
         "field": field,
         "product": product,
-        "sub_product": sub_product,
         "company": company,
         "company_public_response": company_public_response,
         "company_response": company_response,
@@ -411,7 +442,6 @@ def fetch_complaints(
         "company_received_max": company_received_max,
         "state": state,
         "issue": issue,
-        "sub_issue": sub_issue,
         "zip_code": zip_code,
         "tags": tags,
         "submitted_via": submitted_via,
@@ -436,11 +466,9 @@ def fetch_complaints(
 def complaint_stats(
     search_term: str | None = None,
     product: str | list[str] | None = None,
-    sub_product: str | None = None,
     company: str | None = None,
     state: str | None = None,
     issue: str | list[str] | None = None,
-    sub_issue: str | None = None,
     tags: str | None = None,
     company_response: str | None = None,
     submitted_via: str | None = None,
@@ -480,11 +508,9 @@ def complaint_stats(
     filters = {k: v for k, v in {
         "search_term": search_term,
         "product": product,
-        "sub_product": sub_product,
         "company": company,
         "state": state,
         "issue": issue,
-        "sub_issue": sub_issue,
         "tags": tags,
         "company_response": company_response,
         "submitted_via": submitted_via,

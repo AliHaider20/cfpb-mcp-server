@@ -260,6 +260,21 @@ def test_fetch_all_complaints_is_gone():
     assert not hasattr(cfpb_server, "fetch_all_complaints")
 
 
+def test_sub_product_and_sub_issue_params_are_gone():
+    """The API has no sub_product/sub_issue query parameters -- it drops them and returns
+    the parent's total, so both tools reported e.g. 49,280 Bank of America checking
+    complaints as 49,280 CDs when the real figure was 512. Measured across 12
+    company/product/issue combinations: wrong by 1.0x to 96.3x, always HTTP 200. The
+    working form is product='Mortgage<bullet>FHA mortgage'. They stay in KEEP because the
+    API does return them as response fields."""
+    import inspect
+    for tool in (cfpb_server.fetch_complaints, cfpb_server.complaint_stats):
+        params = inspect.signature(tool).parameters
+        assert "sub_product" not in params, tool.__name__
+        assert "sub_issue" not in params, tool.__name__
+    assert "sub_product" in cfpb_server.KEEP and "sub_issue" in cfpb_server.KEEP
+
+
 # --- product taxonomy groups -------------------------------------------------
 # CFPB renamed its products twice and kept the old names live, so a single-value
 # filter undercounts. These cover the widening and the rejection of bad values.
