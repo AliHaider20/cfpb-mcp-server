@@ -107,12 +107,26 @@ def _bucket_keys(field: str) -> list[str]:
 # group so a count spans all three generations of the name.
 BULLET = "\u2022"   # the API joins Parent•Child in one filter value
 
+# Credit and prepaid cards were separate before 2017, merged into one category for six
+# years, then split apart again in 2023. Grouping each live value with the whole merged
+# bucket would give BOTH of them all 206,356 of it, so the bucket is named by its
+# sub-products instead: 186,786 credit, 19,567 prepaid. 3 complaints carry no
+# sub-product and stay reachable only by the merged name.
+_CCP = "Credit card or prepaid card" + BULLET
+
 PRODUCT_GROUPS = (
     ("Credit reporting or other personal consumer reports",
      "Credit reporting, credit repair services, or other personal consumer reports",
      "Credit reporting"),
-    ("Credit card", "Credit card or prepaid card"),
-    ("Prepaid card", "Credit card or prepaid card"),
+    ("Credit card",
+     _CCP + "General-purpose credit card or charge card",
+     _CCP + "Store credit card"),
+    ("Prepaid card",
+     _CCP + "General-purpose prepaid card",
+     _CCP + "Government benefit card",
+     _CCP + "Payroll card",
+     _CCP + "Gift card",
+     _CCP + "Student prepaid card"),
     ("Checking or savings account", "Bank account or service"),
     ("Payday loan, title loan, personal loan, or advance loan",
      "Payday loan, title loan, or personal loan",

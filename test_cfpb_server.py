@@ -312,10 +312,32 @@ def _mock_products(url, params=None, timeout=30):
 def test_renamed_product_widens_to_its_whole_group():
     _clear_cache()
     with patch.object(cfpb_server.SESSION, "get", side_effect=_mock_products) as g:
-        result = cfpb_server.complaint_stats(product="Credit card")
+        result = cfpb_server.complaint_stats(product="Payday loan")
     sent = g.call_args.kwargs["params"]["product"]
-    assert "Credit card or prepaid card" in sent, sent
+    assert "Payday loan, title loan, personal loan, or advance loan" in sent, sent
     assert "product_note" in result
+
+
+def test_merged_card_generation_is_claimed_by_sub_product_not_whole():
+    """Credit and prepaid cards were merged 2017-2023 then split again. Grouping either
+    live value with the whole merged bucket gave BOTH of them all 206,356 of it, so
+    product="Prepaid card" reported 231,752 complaints when the real figure is 44,963."""
+    _clear_cache()
+    with patch.object(cfpb_server.SESSION, "get", side_effect=_mock_products) as g:
+        cfpb_server.complaint_stats(product="Prepaid card")
+    sent = g.call_args.kwargs["params"]["product"]
+    assert "Credit card or prepaid card" not in sent, "claims the credit card half too"
+    assert cfpb_server._CCP + "Payroll card" in sent, sent
+
+    _clear_cache()
+    with patch.object(cfpb_server.SESSION, "get", side_effect=_mock_products) as g:
+        cfpb_server.complaint_stats(product="Credit card")
+    sent = g.call_args.kwargs["params"]["product"]
+    assert "Credit card or prepaid card" not in sent, "claims the prepaid half too"
+    assert cfpb_server._CCP + "Store credit card" in sent, sent
+    # the two halves must not overlap, or a sum of both over-counts
+    assert not (set(cfpb_server.PRODUCT_GROUPS[1][1:])
+                & set(cfpb_server.PRODUCT_GROUPS[2][1:]))
 
 
 def test_product_with_no_retired_name_is_left_alone():
@@ -368,9 +390,10 @@ def test_unknown_parent_is_still_rejected_through_a_bullet():
 def test_product_accepts_a_list():
     _clear_cache()
     with patch.object(cfpb_server.SESSION, "get", side_effect=_mock_products) as g:
-        cfpb_server.complaint_stats(product=["Mortgage", "Credit card"])
+        cfpb_server.complaint_stats(product=["Mortgage", "Payday loan"])
     sent = g.call_args.kwargs["params"]["product"]
-    assert "Mortgage" in sent and "Credit card or prepaid card" in sent
+    assert "Mortgage" in sent
+    assert "Payday loan, title loan, personal loan, or advance loan" in sent
 
 
 def test_fetch_complaints_widens_product_too():
@@ -450,7 +473,9 @@ def test_grouped_values_match_the_live_vocabulary():
         for field, groups in cfpb_server.VALUE_GROUPS.items()
         for group in groups
         for value in group
-        if value not in set(cfpb_server._bucket_keys(field))
+        # only the parent half of a bulleted member is in the vocabulary, which is the
+        # same half _expand_filter validates
+        if value.split(cfpb_server.BULLET)[0] not in set(cfpb_server._bucket_keys(field))
     ]
     assert not missing, f"not in the CFPB vocabulary: {missing}"
 
