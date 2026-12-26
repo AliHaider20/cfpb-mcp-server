@@ -41,8 +41,12 @@ Choosing a tool:
 - Counting, ranking, comparing or spotting patterns ("how many", "most common",
   "which company", "has it changed") -> complaint_stats. It counts across every
   matching complaint server-side in one request. Never count records yourself.
-- Quoting specific complaints as evidence -> fetch_complaints with a small size
-  (25 is plenty). Those records are examples to cite, not a sample to compute from.
+- Pointing to specific complaints -> fetch_complaints with a small size (25 is
+  plenty). Records carry metadata only -- product, issue, sub_issue, company, state,
+  date and complaint_id -- so cite a complaint by its complaint_id. There is no
+  narrative text in this API: never present issue or sub_issue wording as something
+  a consumer wrote or said. Those records are examples to cite, not a sample to
+  compute from.
 - A number you state must come from complaint_stats, not from counting rows.
 
 The dataset holds over 20 million complaints and single companies can account for
