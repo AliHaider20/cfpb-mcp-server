@@ -1,6 +1,10 @@
+import os
 import tempfile
 from pathlib import Path
 from unittest.mock import patch, MagicMock
+
+import pytest
+from fastmcp.exceptions import ToolError
 
 import cfpb_server
 
@@ -254,3 +258,230 @@ def test_complaint_stats_resolves_company_or_asks():
 
 def test_fetch_all_complaints_is_gone():
     assert not hasattr(cfpb_server, "fetch_all_complaints")
+
+
+def test_sub_product_and_sub_issue_params_are_gone():
+    """The API has no sub_product/sub_issue query parameters -- it drops them and returns
+    the parent's total, so both tools reported e.g. 49,280 Bank of America checking
+    complaints as 49,280 CDs when the real figure was 512. Measured across 12
+    company/product/issue combinations: wrong by 1.0x to 96.3x, always HTTP 200. The
+    working form is product='Mortgage<bullet>FHA mortgage'. They stay in KEEP because the
+    API does return them as response fields."""
+    import inspect
+    for tool in (cfpb_server.fetch_complaints, cfpb_server.complaint_stats):
+        params = inspect.signature(tool).parameters
+        assert "sub_product" not in params, tool.__name__
+        assert "sub_issue" not in params, tool.__name__
+    assert "sub_product" in cfpb_server.KEEP and "sub_issue" in cfpb_server.KEEP
+
+
+# --- product taxonomy groups -------------------------------------------------
+# CFPB renamed its products twice and kept the old names live, so a single-value
+# filter undercounts. These cover the widening and the rejection of bad values.
+
+PRODUCT_AGGS = {
+    "aggregations": {
+        "product": {
+            "product": {
+                "buckets": [
+                    {"key": "Credit card"},
+                    {"key": "Credit card or prepaid card"},
+                    {"key": "Prepaid card"},
+                    {"key": "Mortgage"},
+                    {"key": "Payday loan"},
+                    {"key": "Payday loan, title loan, or personal loan"},
+                    {"key": "Payday loan, title loan, personal loan, or advance loan"},
+                ]
+            }
+        }
+    }
+}
+
+
+def _mock_products(url, params=None, timeout=30):
+    m = MagicMock()
+    m.raise_for_status = MagicMock()
+    if params and params.get("size") == 0 and "product" not in (params or {}):
+        m.json.return_value = PRODUCT_AGGS
+    else:
+        m.json.return_value = {"hits": {"hits": [HIT], "total": {"value": 1}},
+                               "aggregations": {}}
+    return m
+
+
+def test_renamed_product_widens_to_its_whole_group():
+    _clear_cache()
+    with patch.object(cfpb_server.SESSION, "get", side_effect=_mock_products) as g:
+        result = cfpb_server.complaint_stats(product="Payday loan")
+    sent = g.call_args.kwargs["params"]["product"]
+    assert "Payday loan, title loan, personal loan, or advance loan" in sent, sent
+    assert "product_note" in result
+
+
+def test_merged_card_generation_is_claimed_by_sub_product_not_whole():
+    """Credit and prepaid cards were merged 2017-2023 then split again. Grouping either
+    live value with the whole merged bucket gave BOTH of them all 206,356 of it, so
+    product="Prepaid card" reported 231,752 complaints when the real figure is 44,963."""
+    _clear_cache()
+    with patch.object(cfpb_server.SESSION, "get", side_effect=_mock_products) as g:
+        cfpb_server.complaint_stats(product="Prepaid card")
+    sent = g.call_args.kwargs["params"]["product"]
+    assert "Credit card or prepaid card" not in sent, "claims the credit card half too"
+    assert cfpb_server._CCP + "Payroll card" in sent, sent
+
+    _clear_cache()
+    with patch.object(cfpb_server.SESSION, "get", side_effect=_mock_products) as g:
+        cfpb_server.complaint_stats(product="Credit card")
+    sent = g.call_args.kwargs["params"]["product"]
+    assert "Credit card or prepaid card" not in sent, "claims the prepaid half too"
+    assert cfpb_server._CCP + "Store credit card" in sent, sent
+    # the two halves must not overlap, or a sum of both over-counts
+    assert not (set(cfpb_server.PRODUCT_GROUPS[1][1:])
+                & set(cfpb_server.PRODUCT_GROUPS[2][1:]))
+
+
+def test_product_with_no_retired_name_is_left_alone():
+    _clear_cache()
+    with patch.object(cfpb_server.SESSION, "get", side_effect=_mock_products) as g:
+        result = cfpb_server.complaint_stats(product="Mortgage")
+    assert g.call_args.kwargs["params"]["product"] == ["Mortgage"]
+    assert "product_note" not in result  # nothing to disclose, so stay quiet
+
+
+def test_unknown_product_is_rejected_not_silently_zero():
+    _clear_cache()
+    with patch.object(cfpb_server.SESSION, "get", side_effect=_mock_products):
+        with pytest.raises(ToolError) as e:
+            cfpb_server.complaint_stats(product="Mortgages")
+    assert "Mortgage" in str(e.value)  # names the value the caller probably meant
+
+
+def test_bulleted_product_reaches_the_api():
+    """The API takes a sub-product only as "Parent<bullet>Child" and the vocabulary lists
+    parents alone, so validating the whole string would reject the one form that works:
+    product="Mortgage<bullet>FHA mortgage" is 66,693 complaints, "Mortgage" is 471,538."""
+    _clear_cache()
+    value = "Mortgage" + cfpb_server.BULLET + "FHA mortgage"
+    with patch.object(cfpb_server.SESSION, "get", side_effect=_mock_products) as g:
+        cfpb_server.complaint_stats(product=value)
+    assert g.call_args.kwargs["params"]["product"] == [value]
+
+
+def test_bulleted_product_is_not_widened():
+    """A retired parent names its sub-products differently, so widening a bulleted value
+    would send pairs the API has never heard of."""
+    _clear_cache()
+    value = "Credit card" + cfpb_server.BULLET + "General-purpose credit card"
+    with patch.object(cfpb_server.SESSION, "get", side_effect=_mock_products) as g:
+        result = cfpb_server.complaint_stats(product=value)
+    assert g.call_args.kwargs["params"]["product"] == [value]
+    assert "product_note" not in result
+
+
+def test_unknown_parent_is_still_rejected_through_a_bullet():
+    """Splitting on the bullet must not become a way to smuggle a bad parent past."""
+    _clear_cache()
+    with patch.object(cfpb_server.SESSION, "get", side_effect=_mock_products):
+        with pytest.raises(ToolError) as e:
+            cfpb_server.complaint_stats(product="Mortgages" + cfpb_server.BULLET + "FHA")
+    assert "Mortgage" in str(e.value)
+
+
+def test_product_accepts_a_list():
+    _clear_cache()
+    with patch.object(cfpb_server.SESSION, "get", side_effect=_mock_products) as g:
+        cfpb_server.complaint_stats(product=["Mortgage", "Payday loan"])
+    sent = g.call_args.kwargs["params"]["product"]
+    assert "Mortgage" in sent
+    assert "Payday loan, title loan, personal loan, or advance loan" in sent
+
+
+def test_fetch_complaints_widens_product_too():
+    """The search tool and the counting tool must filter on the same set."""
+    _clear_cache()
+    with patch.object(cfpb_server.SESSION, "get", side_effect=_mock_products) as g:
+        cfpb_server.fetch_complaints(product="Payday loan", size=1)
+    sent = g.call_args.kwargs["params"]["product"]
+    assert len(sent) == 3, sent
+
+
+# --- issue taxonomy groups ---------------------------------------------------
+
+ISSUE_AGGS = {
+    "aggregations": {
+        "issue": {
+            "issue": {
+                "buckets": [
+                    {"key": "Incorrect information on your report"},
+                    {"key": "Incorrect information on credit report"},
+                    {"key": "Written notification about debt"},
+                    {"key": "Balance transfer"},
+                    {"key": "Balance transfer fee"},
+                ]
+            }
+        }
+    }
+}
+
+
+def _mock_issues(url, params=None, timeout=30):
+    m = MagicMock()
+    m.raise_for_status = MagicMock()
+    if params and params.get("size") == 0 and "issue" not in (params or {}):
+        m.json.return_value = ISSUE_AGGS
+    else:
+        m.json.return_value = {"hits": {"hits": [HIT], "total": {"value": 1}},
+                               "aggregations": {}}
+    return m
+
+
+def test_renamed_issue_widens_to_its_group():
+    _clear_cache()
+    with patch.object(cfpb_server.SESSION, "get", side_effect=_mock_issues) as g:
+        result = cfpb_server.complaint_stats(issue="Incorrect information on your report")
+    assert "Incorrect information on credit report" in g.call_args.kwargs["params"]["issue"]
+    assert "issue_note" in result
+
+
+def test_similar_but_different_issues_are_not_merged():
+    """'Balance transfer' scores 88.9 against 'Balance transfer fee' but is a different
+    issue. Merging them would over-count, so only curated renames are grouped."""
+    _clear_cache()
+    with patch.object(cfpb_server.SESSION, "get", side_effect=_mock_issues) as g:
+        result = cfpb_server.complaint_stats(issue="Balance transfer")
+    assert g.call_args.kwargs["params"]["issue"] == ["Balance transfer"]
+    assert "issue_note" not in result
+
+
+def test_unknown_issue_is_rejected():
+    _clear_cache()
+    with patch.object(cfpb_server.SESSION, "get", side_effect=_mock_issues):
+        with pytest.raises(ToolError) as e:
+            cfpb_server.complaint_stats(issue="Incorrect info on my report")
+    assert "issue" in str(e.value)
+
+
+@pytest.mark.skipif(os.getenv("CFPB_LIVE") != "1",
+                    reason="hits the live CFPB API; run with CFPB_LIVE=1")
+def test_grouped_values_match_the_live_vocabulary():
+    """PRODUCT_GROUPS and ISSUE_GROUPS are hand-typed. A typo, or a value CFPB retires
+    from its aggregations, would make the server reject a legitimate filter."""
+    cfpb_server._CACHE_FILE = Path(tempfile.mkdtemp(prefix="cfpb-live-")) / "aggs.json"
+    _clear_cache()
+    missing = [
+        (field, value)
+        for field, groups in cfpb_server.VALUE_GROUPS.items()
+        for group in groups
+        for value in group
+        # only the parent half of a bulleted member is in the vocabulary, which is the
+        # same half _expand_filter validates
+        if value.split(cfpb_server.BULLET)[0] not in set(cfpb_server._bucket_keys(field))
+    ]
+    assert not missing, f"not in the CFPB vocabulary: {missing}"
+
+
+def test_company_profile_prompt_keeps_the_rules_the_tools_rely_on():
+    text = cfpb_server.company_profile("Navient")
+    assert "needs_company_choice" in text      # must not guess the company
+    assert "complaint_stats" in text           # numbers come from stats, not rows
+    assert "unverified" in text                # allegations, not findings of fact
