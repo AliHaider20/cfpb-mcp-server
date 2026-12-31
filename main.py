@@ -27,6 +27,7 @@ else:
 langfuse_handler = CallbackHandler()
 
 SERVER_PATH = Path(__file__).parent / "cfpb_server.py"
+SEC_SERVER_PATH = Path(__file__).parent / "sec_server.py"
 
 
 async def main():
@@ -37,7 +38,13 @@ async def main():
             "command": sys.executable,
             "args": [str(SERVER_PATH.resolve())],
             "transport": "stdio",
-        }
+        },
+        "sec": {
+            "command": sys.executable,
+            "args": [str(SEC_SERVER_PATH.resolve())],
+            "transport": "stdio",
+            "env": {"SEC_USER_AGENT": os.getenv("SEC_USER_AGENT", "")},
+        },
     })
 
     # 2. Discover MCP tools.
@@ -78,6 +85,9 @@ async def main():
         - Unsure how a company or a filter value is spelled -> find_company or
           valid_filter_values first. Filter values match literally and a near
           miss silently returns nothing.
+        - Securities fraud signals (restatements, late filings, auditor or
+          executive changes) -> company_red_flags for one company,
+          search_filings across all of SEC EDGAR.
 
         If a tool returns needs_company_choice, that is not an error. Show the
         candidate company names and their scores to the user and ask which one
