@@ -27,6 +27,7 @@ else:
 langfuse_handler = CallbackHandler()
 
 SERVER_PATH = Path(__file__).parent / "cfpb_server.py"
+OPENFDA_SERVER_PATH = Path(__file__).parent / "openfda_server.py"
 
 
 async def main():
@@ -37,7 +38,13 @@ async def main():
             "command": sys.executable,
             "args": [str(SERVER_PATH.resolve())],
             "transport": "stdio",
-        }
+        },
+        "openfda": {
+            "command": sys.executable,
+            "args": [str(OPENFDA_SERVER_PATH.resolve())],
+            "transport": "stdio",
+            "env": {"OPENFDA_API_KEY": os.getenv("OPENFDA_API_KEY", "")},
+        },
     })
 
     # 2. Discover MCP tools.
@@ -78,6 +85,8 @@ async def main():
         - Unsure how a company or a filter value is spelled -> find_company or
           valid_filter_values first. Filter values match literally and a near
           miss silently returns nothing.
+        - Drug, medical device or food harm -> adverse_event_stats,
+          fetch_adverse_events and search_recalls (openFDA).
 
         If a tool returns needs_company_choice, that is not an error. Show the
         candidate company names and their scores to the user and ask which one
