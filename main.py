@@ -28,6 +28,26 @@ langfuse_handler = CallbackHandler()
 
 SERVER_PATH = Path(__file__).parent / "cfpb_server.py"
 
+COURTLISTENER_WRITE_TOOLS = {
+    "create_search_alert", "delete_search_alert", "subscribe_to_docket_alert",
+    "unsubscribe_from_docket_alert", "pray_for_document", "withdraw_prayer",
+    "create_tag", "update_tag", "delete_tag", "add_docket_to_tag", "remove_docket_from_tag",
+}
+
+
+def courtlistener_server() -> dict:
+    """Free Law Project's hosted MCP server, or nothing when no token is set."""
+    token = os.getenv("COURTLISTENER_API_TOKEN")
+    if not token:
+        print("COURTLISTENER_API_TOKEN not set: running without CourtListener.")
+        return {}
+    return {"courtlistener": {
+        "url": "https://mcp.courtlistener.com/",
+        "transport": "streamable_http",
+        # API tokens use the "Token" scheme; "Bearer" is for OAuth and returns 401.
+        "headers": {"Authorization": f"Token {token}"},
+    }}
+
 
 async def main():
 
@@ -37,7 +57,8 @@ async def main():
             "command": sys.executable,
             "args": [str(SERVER_PATH.resolve())],
             "transport": "stdio",
-        }
+        },
+        **courtlistener_server(),
     })
 
     # 2. Discover MCP tools.
@@ -46,7 +67,9 @@ async def main():
     #    session's task group and the stdio stream is already closed by then
     #    (anyio.ClosedResourceError), so per-call processes it is. The server
     #    caches its company list to disk precisely because it keeps restarting.
-    tools = await client.get_tools()
+    # Drop CourtListener tools that change the user's account: the API token grants
+    # full account access, and this agent only needs to read.
+    tools = [t for t in await client.get_tools() if t.name not in COURTLISTENER_WRITE_TOOLS]
 
     print("Available MCP tools:")
 
@@ -78,6 +101,10 @@ async def main():
         - Unsure how a company or a filter value is spelled -> find_company or
           valid_filter_values first. Filter values match literally and a near
           miss silently returns nothing.
+
+        Has anyone already sued? -> the CourtListener tools (search with
+        type=r for federal dockets). A strong complaint signal with no matching
+        lawsuit is a lead; one with a lawsuit is a copycat or follow-on.
 
         If a tool returns needs_company_choice, that is not an error. Show the
         candidate company names and their scores to the user and ask which one
