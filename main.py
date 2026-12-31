@@ -27,6 +27,7 @@ else:
 langfuse_handler = CallbackHandler()
 
 SERVER_PATH = Path(__file__).parent / "cfpb_server.py"
+BREACH_SERVER_PATH = Path(__file__).parent / "breach_server.py"
 
 
 async def main():
@@ -37,7 +38,12 @@ async def main():
             "command": sys.executable,
             "args": [str(SERVER_PATH.resolve())],
             "transport": "stdio",
-        }
+        },
+        "breaches": {
+            "command": sys.executable,
+            "args": [str(BREACH_SERVER_PATH.resolve())],
+            "transport": "stdio",
+        },
     })
 
     # 2. Discover MCP tools.
@@ -78,6 +84,8 @@ async def main():
         - Unsure how a company or a filter value is spelled -> find_company or
           valid_filter_values first. Filter values match literally and a near
           miss silently returns nothing.
+        - Data breaches -> search_breaches and breach_stats (Washington and
+          California Attorney General breach notices).
 
         If a tool returns needs_company_choice, that is not an error. Show the
         candidate company names and their scores to the user and ask which one
