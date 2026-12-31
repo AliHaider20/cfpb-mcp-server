@@ -27,6 +27,7 @@ else:
 langfuse_handler = CallbackHandler()
 
 SERVER_PATH = Path(__file__).parent / "cfpb_server.py"
+TCPA_SERVER_PATH = Path(__file__).parent / "tcpa_server.py"
 
 
 async def main():
@@ -37,7 +38,14 @@ async def main():
             "command": sys.executable,
             "args": [str(SERVER_PATH.resolve())],
             "transport": "stdio",
-        }
+        },
+        "tcpa": {
+            "command": sys.executable,
+            "args": [str(TCPA_SERVER_PATH.resolve())],
+            "transport": "stdio",
+            # stdio servers get a minimal environment, so pass the key explicitly
+            "env": {"FTC_API_KEY": os.getenv("FTC_API_KEY", "")},
+        },
     })
 
     # 2. Discover MCP tools.
@@ -78,6 +86,10 @@ async def main():
         - Unsure how a company or a filter value is spelled -> find_company or
           valid_filter_values first. Filter values match literally and a near
           miss silently returns nothing.
+
+        Unwanted calls and texts (TCPA) -> the fcc_* and ftc_* tools. Only
+        fcc_complaint_stats can count; those databases identify callers by phone
+        number only, so never name a company behind a number yourself.
 
         If a tool returns needs_company_choice, that is not an error. Show the
         candidate company names and their scores to the user and ask which one
