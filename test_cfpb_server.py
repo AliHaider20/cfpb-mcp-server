@@ -151,6 +151,22 @@ def test_exact_company_name_is_used_as_given():
     assert choice is None
 
 
+def test_brand_alias_beats_fuzzy_word_overlap():
+    """'chase bank' fuzzy-ranks CATHAY BANK first; the alias must win."""
+    names = ["CATHAY BANK", "JPMORGAN CHASE & CO.", "TD BANK US HOLDING COMPANY", "U.S. BANCORP"]
+    with patch("cfpb_server._bucket_keys", return_value=names):
+        assert cfpb_server._resolve_company("Chase Bank") == ("JPMORGAN CHASE & CO.", None)
+        assert cfpb_server._resolve_company("US Bank") == ("U.S. BANCORP", None)
+        assert cfpb_server._resolve_company("U.S. Bank") == ("U.S. BANCORP", None)
+        assert cfpb_server.find_company("chase bank")["resolved"] == "JPMORGAN CHASE & CO."
+
+
+def test_alias_to_a_missing_company_falls_back_to_fuzzy():
+    with patch("cfpb_server._bucket_keys", return_value=["CATHAY BANK"]):
+        name, _ = cfpb_server._resolve_company("chase bank")
+    assert name != "JPMORGAN CHASE & CO."
+
+
 def test_unknown_company_reports_error():
     _clear_cache()
     with patch("cfpb_server.SESSION.get", side_effect=_mock_get):
@@ -459,6 +475,93 @@ def test_unknown_issue_is_rejected():
         with pytest.raises(ToolError) as e:
             cfpb_server.complaint_stats(issue="Incorrect info on my report")
     assert "issue" in str(e.value)
+
+
+# --- enum filter fields ------------------------------------------------------
+# tags, timely, submitted_via and the two response types are plain enums with no
+# retired names, but the API answers a near miss with total=0 rather than an error,
+# so a case slip reads as "no complaints found". Measured against TransUnion:
+# submitted_via='web' -> 0 where 'Web' -> 5,529,524; timely='yes' -> 0 where
+# 'Yes' -> 5,570,436; tags='Older Americans' -> 0 where 'Older American' -> 18,566.
+
+ENUM_AGGS = {
+    "aggregations": {
+        "tags": {"tags": {"buckets": [
+            {"key": "Servicemember"},
+            {"key": "Older American"},
+            {"key": "Older American, Servicemember"},
+        ]}},
+        "timely": {"timely": {"buckets": [{"key": "Yes"}, {"key": "No"}]}},
+        "submitted_via": {"submitted_via": {"buckets": [
+            {"key": "Web"}, {"key": "Phone"}, {"key": "Referral"},
+        ]}},
+        "company_response": {"company_response": {"buckets": [
+            {"key": "Closed with explanation"},
+            {"key": "Closed with non-monetary relief"},
+            {"key": "Closed"},
+        ]}},
+        "company_public_response": {"company_public_response": {"buckets": [
+            {"key": "Company chooses not to provide a public response"},
+        ]}},
+    }
+}
+
+
+def _mock_enums(url, params=None, timeout=30):
+    m = MagicMock()
+    m.raise_for_status = MagicMock()
+    if params == {"size": 0}:          # the vocabulary fetch, which sends nothing else
+        m.json.return_value = ENUM_AGGS
+    else:
+        m.json.return_value = {"hits": {"hits": [HIT], "total": {"value": 1}},
+                               "aggregations": {}}
+    return m
+
+
+@pytest.mark.parametrize("field,typo,meant", [
+    ("tags", "Older Americans", "Older American"),
+    ("timely", "yes", "Yes"),
+    ("submitted_via", "web", "Web"),
+    ("company_response", "closed with explanation", "Closed with explanation"),
+])
+def test_mistyped_enum_filter_is_rejected_not_silently_zero(field, typo, meant):
+    _clear_cache()
+    with patch.object(cfpb_server.SESSION, "get", side_effect=_mock_enums):
+        with pytest.raises(ToolError) as e:
+            cfpb_server.complaint_stats(**{field: typo})
+    assert meant in str(e.value)       # names the value the caller probably meant
+
+
+def test_correct_enum_value_is_passed_through_unwidened():
+    _clear_cache()
+    with patch.object(cfpb_server.SESSION, "get", side_effect=_mock_enums) as g:
+        result = cfpb_server.complaint_stats(timely="Yes", tags="Older American")
+    sent = g.call_args.kwargs["params"]
+    assert sent["timely"] == ["Yes"], sent
+    assert sent["tags"] == ["Older American"], sent
+    assert "product_note" not in result and "issue_note" not in result
+
+
+def test_real_value_resembling_a_longer_one_is_not_rejected():
+    """'Closed' is its own response type (17,611 complaints), not a truncation of
+    'Closed with explanation'. Validation must let it through."""
+    _clear_cache()
+    with patch.object(cfpb_server.SESSION, "get", side_effect=_mock_enums) as g:
+        cfpb_server.complaint_stats(company_response="Closed")
+    assert g.call_args.kwargs["params"]["company_response"] == ["Closed"]
+
+
+def test_fetch_complaints_validates_enum_filters_too():
+    _clear_cache()
+    with patch.object(cfpb_server.SESSION, "get", side_effect=_mock_enums):
+        with pytest.raises(ToolError) as e:
+            cfpb_server.fetch_complaints(submitted_via="web")
+    assert "Web" in str(e.value)
+    # the fifth field reaches only fetch_complaints, so it needs its own cover
+    _clear_cache()
+    with patch.object(cfpb_server.SESSION, "get", side_effect=_mock_enums):
+        with pytest.raises(ToolError):
+            cfpb_server.fetch_complaints(company_public_response="company chooses not to")
 
 
 @pytest.mark.skipif(os.getenv("CFPB_LIVE") != "1",
