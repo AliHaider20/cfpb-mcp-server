@@ -27,6 +27,7 @@ else:
 langfuse_handler = CallbackHandler()
 
 SERVER_PATH = Path(__file__).parent / "cfpb_server.py"
+NHTSA_SERVER_PATH = Path(__file__).parent / "nhtsa_server.py"
 
 
 async def main():
@@ -37,7 +38,12 @@ async def main():
             "command": sys.executable,
             "args": [str(SERVER_PATH.resolve())],
             "transport": "stdio",
-        }
+        },
+        "nhtsa": {
+            "command": sys.executable,
+            "args": [str(NHTSA_SERVER_PATH.resolve())],
+            "transport": "stdio",
+        },
     })
 
     # 2. Discover MCP tools.
@@ -78,6 +84,10 @@ async def main():
         - Unsure how a company or a filter value is spelled -> find_company or
           valid_filter_values first. Filter values match literally and a near
           miss silently returns nothing.
+
+        Vehicle defects -> the NHTSA tools. vehicle_complaint_stats counts every
+        complaint for a make, model and year; check vehicle_recalls and
+        search_investigations for whether the maker or NHTSA already acted.
 
         If a tool returns needs_company_choice, that is not an error. Show the
         candidate company names and their scores to the user and ask which one
