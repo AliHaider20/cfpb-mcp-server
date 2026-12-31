@@ -213,7 +213,10 @@ VALUE_GROUPS = {"product": PRODUCT_GROUPS, "issue": ISSUE_GROUPS}
 
 def _expand_filter(field: str, value: str | list[str] | None) -> tuple[list[str] | None, str | None]:
     """
-    Widen one or more filter values to their taxonomy groups.
+    Validate one or more filter values, and widen them to their taxonomy groups.
+
+    A field with no groups (tags, timely, submitted_via, the response types) is
+    validated and passed through unchanged.
 
     Returns (values_to_query, note). Rejects an unrecognised value, naming the closest
     real one: the API answers an unknown product or issue with 0 complaints instead of
@@ -246,7 +249,7 @@ def _expand_filter(field: str, value: str | list[str] | None) -> tuple[list[str]
         # its sub-values differently; widen here once that mapping is worked out.
         if BULLET in one:
             continue
-        for group in VALUE_GROUPS[field]:
+        for group in VALUE_GROUPS.get(field, ()):
             if one in group:
                 values += [g for g in group if g not in values]
 
@@ -274,6 +277,24 @@ AUTO_MATCH_SCORE = 95.0
 AUTO_MATCH_GAP = 5.0
 SHORTLIST_SCORE = 70.0
 
+# Everyday brand names that fuzzy matching gets wrong, because the shared word
+# ("bank") outscores the brand: "chase bank" ranks CATHAY BANK first and never
+# reaches JPMORGAN CHASE & CO.; "us bank" auto-resolved to TD BANK. Keys are
+# lowercased, punctuation-stripped (utils.default_process).
+# shortcut: hand-kept list, add a brand when a user's everyday name misses.
+COMPANY_ALIASES = {
+    "chase bank": "JPMORGAN CHASE & CO.",
+    "chase": "JPMORGAN CHASE & CO.",
+    "jp morgan": "JPMORGAN CHASE & CO.",
+    "citi": "CITIBANK, N.A.",
+    "citi bank": "CITIBANK, N.A.",
+    "amex": "AMERICAN EXPRESS COMPANY",
+    "us bank": "U.S. BANCORP",
+    "u s bank": "U.S. BANCORP",
+    "capital one": "CAPITAL ONE FINANCIAL CORPORATION",
+    "bofa": "BANK OF AMERICA, NATIONAL ASSOCIATION",
+}
+
 
 def match_company_from_db(company_name: str, limit: int = 5) -> list[dict]:
     """
@@ -300,6 +321,11 @@ def _resolve_company(company_name: str) -> tuple[str | None, dict | None]:
     """
     if company_name in _bucket_keys("company"):
         return company_name, None  # already an exact CFPB name
+
+    alias = COMPANY_ALIASES.get(" ".join(utils.default_process(company_name).split()))
+    if alias in _bucket_keys("company"):  # guard against CFPB renaming the entity
+        logging.info(f"Matched '{company_name}' to '{alias}' (alias)")
+        return alias, None
 
     candidates = match_company_from_db(company_name)
     if not candidates:
@@ -334,7 +360,7 @@ def find_company(name: str) -> dict:
     Look up how a company is named in the CFPB database, without running a search.
 
     Applies the same rule the search tools use, so the answer does not depend on your
-    judgement: a `resolved` name is safe to use directly, while `needs_confirmation`
+    judgement: a `resolved` name is safe to use directly, while `needs_company_choice`
     means you must ask the user which candidate they meant before searching.
 
     Scores are fuzzy string similarity, not confidence that it is the right company:
@@ -448,6 +474,14 @@ def fetch_complaints(
 
     product, _ = _expand_filter("product", product)
     issue, _ = _expand_filter("issue", issue)
+    # Case alone silently zeroes a result: submitted_via='web' returns 0 where 'Web'
+    # returns 19.4M, so these are checked rather than passed through.
+    tags, _ = _expand_filter("tags", tags)
+    timely, _ = _expand_filter("timely", timely)
+    submitted_via, _ = _expand_filter("submitted_via", submitted_via)
+    company_response, _ = _expand_filter("company_response", company_response)
+    company_public_response, _ = _expand_filter(
+        "company_public_response", company_public_response)
 
     params = {k: v for k, v in {
         "search_term": search_term,
@@ -522,6 +556,10 @@ def complaint_stats(
 
     product, product_note = _expand_filter("product", product)
     issue, issue_note = _expand_filter("issue", issue)
+    tags, _ = _expand_filter("tags", tags)
+    timely, _ = _expand_filter("timely", timely)
+    submitted_via, _ = _expand_filter("submitted_via", submitted_via)
+    company_response, _ = _expand_filter("company_response", company_response)
 
     filters = {k: v for k, v in {
         "search_term": search_term,
