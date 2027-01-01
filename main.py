@@ -27,6 +27,7 @@ else:
 langfuse_handler = CallbackHandler()
 
 SERVER_PATH = Path(__file__).parent / "cfpb_server.py"
+GDELT_SERVER_PATH = Path(__file__).parent / "gdelt_server.py"
 
 
 async def main():
@@ -37,7 +38,12 @@ async def main():
             "command": sys.executable,
             "args": [str(SERVER_PATH.resolve())],
             "transport": "stdio",
-        }
+        },
+        "news": {
+            "command": sys.executable,
+            "args": [str(GDELT_SERVER_PATH.resolve())],
+            "transport": "stdio",
+        },
     })
 
     # 2. Discover MCP tools.
@@ -78,6 +84,8 @@ async def main():
         - Unsure how a company or a filter value is spelled -> find_company or
           valid_filter_values first. Filter values match literally and a near
           miss silently returns nothing.
+        - Is it in the news, and is coverage growing -> search_news and
+          news_volume (GDELT, last 3 months).
 
         If a tool returns needs_company_choice, that is not an error. Show the
         candidate company names and their scores to the user and ask which one
