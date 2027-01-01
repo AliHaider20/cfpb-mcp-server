@@ -42,7 +42,8 @@ MIN_SPIKE_RATIO = 1.5
 # don't read as drops or silence.
 LAG_DAYS = {"complaint_spikes": 15}
 MIN_DAYS = {"recalls": 30,
-            "cpsc_recalls": 14}  # CPSC posts weekly (Thursdays) and skips holiday weeks
+            "cpsc_recalls": 14,  # CPSC posts weekly (Thursdays) and skips holiday weeks
+            "health_breaches": 60}  # HHS posts reports about five weeks after submission
 
 
 def company_key(name: str) -> str:
@@ -60,18 +61,33 @@ def signal(company, source, kind, summary, evidence, size=None, momentum=None, s
 
 # ---------- sources ----------
 def breaches(since: date, until: date) -> list[dict]:
+    """State AG notices (Washington, California). HHS has its own source: it posts weeks late."""
     out = []
     for g in breach_server.search_breaches(since=str(since), until=str(until), size=100)["results"]:
+        if not (g["washington"] or g["california"]):
+            continue  # HHS-only: counted by health_breaches over its own lagged window
         wa = g["washington"][0] if g["washington"] else {}
         people = wa.get("washingtonians_affected")
         sensitive = wa.get("industry") in SENSITIVE_INDUSTRIES
+        states = [s for s in g["states"] if s != "hhs"]
         out.append(signal(
             g["organization"], "state AG", "breach", severity=3 if sensitive else 2, size=people,
-            summary=f"Breach notice in {', '.join(g['states'])}"
+            summary=f"Breach notice in {', '.join(states)}"
                     + (f"; {people:,} Washington residents" if people else "")
                     + (f"; {wa['industry'].lower()} data" if sensitive else ""),
             evidence=g["latest"]))
     return out
+
+
+def health_breaches(since: date, until: date) -> list[dict]:
+    """HHS OCR reports of health data breaches affecting 500+ people, with national counts."""
+    return [signal(r["organization"], "HHS", "breach", severity=3, size=r["individuals_affected"],
+                   summary=f"HHS health breach report submitted {r['submitted']}"
+                           + (f": {r['individuals_affected']:,} individuals affected nationally"
+                              if r["individuals_affected"] else "")
+                           + f" ({r['breach_type'] or 'type not given'}, {r['entity_type'] or 'entity type not given'})",
+                   evidence=f"HHS OCR breach portal, {r['organization']}, submitted {r['submitted']}")
+            for r in breach_server._match(breach_server._hhs_rows(), "submitted", "", since, until)]
 
 
 def restatements(since: date, until: date) -> list[dict]:
@@ -136,7 +152,7 @@ def complaint_spikes(since: date, until: date) -> list[dict]:
 
 SOURCES = {"breaches": breaches, "restatements": restatements, "recalls": recalls,
            "investigations": investigations, "complaint_spikes": complaint_spikes,
-           "cpsc_recalls": cpsc_recalls}
+           "cpsc_recalls": cpsc_recalls, "health_breaches": health_breaches}
 
 
 # ---------- scoring ----------

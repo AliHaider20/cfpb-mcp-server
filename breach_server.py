@@ -23,26 +23,34 @@ logging.basicConfig(level=logging.INFO)
 
 WA_API = "https://data.wa.gov/resource/sb4j-ca4h.json"
 CA_CSV = "https://oag.ca.gov/privacy/databreach/list-export"
+HHS_PORTAL = "https://ocrportal.hhs.gov/ocr/breach/"
 
 SESSION = requests.Session()
 SESSION.headers["User-Agent"] = "breach-mcp-server/0.1"
 
 INSTRUCTIONS = """
-Search the data breach notices companies must file with state Attorneys General, the
-starting point of almost every data breach class action.
+Search the data breach notices organizations must file with state Attorneys General and,
+for health data, with HHS: the starting point of almost every data breach class action.
 
 Sources:
 - Washington AG (since 2015): organization, Washington residents affected, cause
   (cyberattack, unauthorized access, theft or mistake), industry, breach and notice dates.
 - California AG (since 2012): organization, breach dates and the date reported. No
   counts of people affected; California only lists breaches affecting 500+ residents.
+- HHS Office for Civil Rights (since 2009): every HIPAA breach of health data affecting
+  500+ people, from health care providers, health plans and their business associates,
+  with the number of individuals affected nationally, the type of breach, where the data
+  was and, once OCR resolves a case, its description. HHS posts notices about five weeks
+  after they are submitted, so the latest weeks look empty.
 
 Choosing a tool:
 - New breaches, or every notice from one organization -> search_breaches. Results are
-  grouped by organization, so a breach reported in both states shows both notices.
+  grouped by organization, so a breach reported in both states and to HHS shows every
+  notice.
 - How many breaches, which causes and industries, the largest ones -> breach_stats.
-  Counts are server-side (Washington) or over the complete list (California). Never
-  count fetched rows yourself.
+  Counts are server-side (Washington) or over the complete list (California, HHS). Never
+  count fetched rows yourself. One incident at a business associate can appear once
+  under it and again under each client that reported it, so HHS totals can overlap.
 
 Strongest signals: a large number of people affected, sensitive data (health, SSN,
 financial), a long delay between the breach and the notice, the same organization
@@ -56,7 +64,9 @@ mcp = FastMCP("state-ag-breaches", instructions=INSTRUCTIONS)
 
 MAX_SIZE = 100
 _CA_CACHE = Path(tempfile.gettempdir()) / "ca_breach_list.csv"
-_CA_TTL_SECONDS = 24 * 3600
+_HHS_CACHE = Path(tempfile.gettempdir()) / "hhs_breach_list.csv"
+_TTL_SECONDS = 24 * 3600
+_HHS_COLUMNS = '"State","Covered Entity Type","Individuals Affected"'  # the name column's header is junk
 _SUFFIXES = re.compile(r"\b(inc|llc|llp|lp|ltd|corp|corporation|co|company|the|pc|pllc|na|n a)\b")
 
 
@@ -112,26 +122,41 @@ def _wa_row(r: dict) -> dict:
     }
 
 
-# ---------- California (CSV; the server restarts per call, so it is cached on disk) ----------
-def _ca_rows() -> list[dict]:
-    text = None
+def _cached(path: Path, fetch) -> str:
+    """The server restarts per call, so downloaded lists are kept on disk for a day."""
     try:
-        if time.time() - _CA_CACHE.stat().st_mtime < _CA_TTL_SECONDS:
-            text = _CA_CACHE.read_text(encoding="utf-8")
+        if time.time() - path.stat().st_mtime < _TTL_SECONDS:
+            return path.read_text(encoding="utf-8")
     except OSError:
         pass  # missing or stale: fetch it fresh
-    if text is None:
-        r = SESSION.get(CA_CSV, timeout=60)
-        r.raise_for_status()
-        text = r.text
-        if not text.startswith('"Organization Name"'):  # an error page, not the list
-            raise ToolError("California AG did not return its breach list; try again later.")
-        try:
-            _CA_CACHE.write_text(text, encoding="utf-8", newline="")  # keep CRLF as-is
-        except OSError:
-            pass  # the cache is an optimisation, not a requirement
+    text = fetch()
+    try:
+        path.write_text(text, encoding="utf-8", newline="")  # keep CRLF as-is
+    except OSError:
+        pass  # the cache is an optimisation, not a requirement
+    return text
+
+
+def _match(rows: list[dict], when: str, organization: str, since: date | None, until: date | None) -> list[dict]:
+    key = _norm(organization)
+    return [r for r in rows
+            if (not key or key in _norm(r["organization"]))
+            and (not since or (r[when] and r[when] >= since))
+            and (not until or (r[when] and r[when] <= until))]
+
+
+# ---------- California (CSV) ----------
+def _ca_download() -> str:
+    r = SESSION.get(CA_CSV, timeout=60)
+    r.raise_for_status()
+    if not r.text.startswith('"Organization Name"'):  # an error page, not the list
+        raise ToolError("California AG did not return its breach list; try again later.")
+    return r.text
+
+
+def _ca_rows() -> list[dict]:
     rows = []
-    for row in list(csv.reader(io.StringIO(text)))[1:]:
+    for row in list(csv.reader(io.StringIO(_cached(_CA_CACHE, _ca_download))))[1:]:
         if len(row) != 3:
             continue  # blank line
         org, breach_dates, reported = row
@@ -143,47 +168,116 @@ def _ca_rows() -> list[dict]:
     return rows
 
 
-def _ca_match(organization: str, since: date | None, until: date | None) -> list[dict]:
-    key = _norm(organization)
-    return [r for r in _ca_rows()
-            if (not key or key in _norm(r["organization"]))
-            and (not since or (r["reported"] and r["reported"] >= since))
-            and (not until or (r["reported"] and r["reported"] <= until))]
+# ---------- HHS OCR (JSF portal whose CSV export is a form button) ----------
+def _jsf(html: str, pattern: str) -> str:
+    if not (m := re.search(pattern, html)):
+        raise ToolError("The HHS breach portal changed its pages; HHS data is unavailable until this is fixed.")
+    return m.group(1)
+
+
+def _hhs_download() -> str:
+    """Both HIPAA lists (under investigation, then the archive) as one CSV, fetched by
+    replaying the portal's own form posts in one cookie session."""
+    web = requests.Session()  # fresh, so an expired JSF session cookie is never reused
+    web.headers.update(SESSION.headers)
+    state = lambda html: _jsf(html, r'javax\.faces\.ViewState[^>]*(?:value="|><!\[CDATA\[)([^"\]]+)')
+    link = lambda html, label: _jsf(html, r"\{'(ocrForm:\w+)':'[^']*'\},''\);return false\">(?:<img [^>]*title=\")?"
+                                     + label)
+
+    def post(page: str, html: str, fields: dict, ajax: bool = False) -> str:
+        fields = {"ocrForm": "ocrForm", "javax.faces.ViewState": state(html), **fields}
+        r = web.post(HHS_PORTAL + page, timeout=300,
+                     **({"data": fields, "headers": {"Faces-Request": "partial/ajax"}} if ajax
+                        else {"files": {k: (None, v) for k, v in fields.items()}}))  # the form is multipart
+        r.raise_for_status()
+        return r.text
+
+    def export(html: str, tab_index: str) -> str:
+        button = link(html, "Export as CSV")
+        text = post("breach_report_hip.jsf", html, {f"{tab}_activeIndex": tab_index, button: button})
+        if _HHS_COLUMNS not in text.split("\n", 1)[0]:  # an error page, not the list
+            raise ToolError("HHS did not return its breach list; try again later.")
+        return text
+
+    front = web.get(HHS_PORTAL + "breach_report.jsf", timeout=60)  # redirects to the front page
+    front.raise_for_status()
+    go = link(front.text, "View HIPAA Breach Reports")
+    page = post("breach_frontpage.jsf", front.text, {go: go})
+    tab = _jsf(page, r'id="(ocrForm:\w+)_activeIndex"')
+    current = export(page, "0")
+    archive = post("breach_report_hip.jsf", page, {  # what clicking the Archive tab sends
+        "javax.faces.partial.ajax": "true", "javax.faces.source": tab, "javax.faces.partial.execute": tab,
+        "javax.faces.partial.render": "ocrForm:breachReports ocrForm:results",
+        "javax.faces.behavior.event": "tabChange", "javax.faces.partial.event": "tabChange",
+        f"{tab}_newTab": f"{tab}:archiveTab", f"{tab}_tabindex": "1", f"{tab}_activeIndex": "1"}, ajax=True)
+    return current + export(archive, "1").split("\n", 1)[1]  # drop the archive's header row
+
+
+def _hhs_rows() -> list[dict]:
+    rows = []
+    for row in list(csv.reader(io.StringIO(_cached(_HHS_CACHE, _hhs_download))))[1:]:
+        if len(row) != 9:
+            continue  # blank line
+        name, state, entity, affected, submitted, kind, location, associate, description = (v.strip() for v in row)
+        rows.append({
+            "organization": name, "state": state or None, "entity_type": entity or None,
+            "individuals_affected": int(affected) if affected.isdigit() else None,
+            "submitted": _us_date(submitted), "breach_type": kind or None, "location": location or None,
+            "business_associate_present": associate == "Yes", "description": description or None,
+        })
+    return rows
+
+
+def _tally(rows: list[dict], key: str) -> dict:
+    """{value: {"notices", "affected"}} over every row, most notices first."""
+    out: dict[str, dict] = {}
+    for x in rows:
+        t = out.setdefault(x[key] or "Unknown", {"notices": 0, "affected": 0})
+        t["notices"] += 1
+        t["affected"] += x["individuals_affected"] or 0
+    return dict(sorted(out.items(), key=lambda kv: kv[1]["notices"], reverse=True))
 
 
 # ---------- tools ----------
 @mcp.tool
 def search_breaches(organization: str = "", since: str = "", until: str = "",
                     min_washingtonians_affected: int = 0, size: int = 25) -> dict:
-    """Breach notices filed with the Washington and California Attorneys General,
-    newest first, grouped by organization.
+    """Breach notices filed with the Washington and California Attorneys General and
+    health data breaches reported to HHS, newest first, grouped by organization. Each
+    group has "washington", "california" and "hhs" lists and "states" naming the
+    sources that have notices ("hhs" = HHS, national counts, 500+ people).
 
     organization: part of the name ("TD Bank", "Vagaro"). Optional: leave it empty
       with `since` for a feed of new breaches.
-    since / until: YYYY-MM-DD on the date the notice was filed.
-    min_washingtonians_affected: keep only Washington notices at least this large
-      (this also drops California-only organizations).
+    since / until: YYYY-MM-DD on the date the notice was filed (submitted, for HHS).
+    min_washingtonians_affected: keep only Washington notices at least this large;
+      California and HHS notices are then left out entirely.
     size: organizations to return (max 100)."""
     s, u = _iso(since, "since"), _iso(until, "until")
     if not organization.strip() and not s:
         raise ToolError("Give an organization, a since date, or both.")
     size = max(1, min(size, MAX_SIZE))
+    wa_only = bool(min_washingtonians_affected)
     with ThreadPoolExecutor(max_workers=2) as pool:
         wa_f = pool.submit(_wa, {"$where": _wa_where(organization.strip(), s, u, min_washingtonians_affected),
                                  "$order": "datesubmitted DESC", "$limit": 1000})
-        ca = [] if min_washingtonians_affected else _ca_match(organization, s, u)
+        hhs_f = pool.submit(lambda: [] if wa_only else _match(_hhs_rows(), "submitted", organization, s, u))
+        ca = [] if wa_only else _match(_ca_rows(), "reported", organization, s, u)
         wa = [_wa_row(r) for r in wa_f.result()]
+        hhs = hhs_f.result()
 
+    sources = (("washington", wa, "notice_date"), ("california", ca, "reported"), ("hhs", hhs, "submitted"))
     groups: dict[str, dict] = {}
-    for state, rows, when in (("washington", wa, "notice_date"), ("california", ca, "reported")):
+    for source, rows, when in sources:
         for r in rows:
             g = groups.setdefault(_norm(r["organization"]) or r["organization"],
-                                  {"organization": r["organization"], "latest": "", "washington": [], "california": []})
-            g[state].append({**r, "reported": str(r["reported"] or "") or None} if state == "california" else r)
+                                  {"organization": r["organization"], "latest": "",
+                                   **{name: [] for name, _, _ in sources}})
+            g[source].append({**r, when: str(r[when] or "") or None})  # dates as strings, like Washington's
             g["latest"] = max(g["latest"], str(r[when] or ""))
     ordered = sorted(groups.values(), key=lambda g: g["latest"], reverse=True)
     for g in ordered:
-        g["states"] = [st for st in ("washington", "california") if g[st]]
+        g["states"] = [name for name, _, _ in sources if g[name]]
     return {"organizations_found": len(ordered), "results": ordered[:size],
             # shortcut: Washington rows are capped at 1,000 per call; narrow the dates if this shows.
             **({"note": "Washington returned 1,000 notices, the cap; narrow the dates."} if len(wa) >= 1000 else {})}
@@ -194,7 +288,9 @@ def breach_stats(since: str = "", until: str = "") -> dict:
     """Breach counts for a period (YYYY-MM-DD on the notice date, both optional).
 
     washington: notices, residents affected, by cause, by industry and the 10 largest.
-    california: notices, by month and organizations that filed more than once."""
+    california: notices, by month and organizations that filed more than once.
+    hhs: health data breaches of 500+ people: notices, individuals affected nationally,
+      by type of breach, by type of entity and the 10 largest."""
     s, u = _iso(since, "since"), _iso(until, "until")
     where = _wa_where("", s, u)
     agg = "count(*) as notices, sum(washingtoniansaffected) as affected"
@@ -205,7 +301,8 @@ def breach_stats(since: str = "", until: str = "") -> dict:
         "industry": lambda: _wa({"$select": f"industrytype, {agg}", "$where": where,
                                  "$group": "industrytype", "$order": "notices DESC"}),
         "largest": lambda: _wa({"$where": where, "$order": "washingtoniansaffected DESC", "$limit": 10}),
-        "ca": lambda: _ca_match("", s, u),
+        "ca": lambda: _match(_ca_rows(), "reported", "", s, u),
+        "hhs": lambda: _match(_hhs_rows(), "submitted", "", s, u),
     }
     with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
         r = {k: f.result() for k, f in {k: pool.submit(f) for k, f in jobs.items()}.items()}
@@ -213,7 +310,7 @@ def breach_stats(since: str = "", until: str = "") -> dict:
     num = lambda v: int(float(v)) if v else 0
     breakdown = lambda rows, key: {(x.get(key) or "Unknown"): {"notices": num(x["notices"]), "affected": num(x.get("affected"))}
                                    for x in rows}
-    ca = r["ca"]
+    ca, hhs = r["ca"], r["hhs"]
     repeat = Counter(_norm(x["organization"]) for x in ca)
     names = {_norm(x["organization"]): x["organization"] for x in ca}
     return {
@@ -228,6 +325,13 @@ def breach_stats(since: str = "", until: str = "") -> dict:
             "notices": len(ca),
             "by_month": dict(sorted(Counter(x["reported"].strftime("%Y-%m") for x in ca if x["reported"]).items())),
             "repeat_filers": {names[k]: n for k, n in repeat.most_common(15) if n > 1},
+        },
+        "hhs": {
+            "notices": len(hhs), "individuals_affected": sum(x["individuals_affected"] or 0 for x in hhs),
+            "by_breach_type": _tally(hhs, "breach_type"),  # combined types ("Loss, Theft") stay one category
+            "by_entity_type": _tally(hhs, "entity_type"),
+            "largest": [{**x, "submitted": str(x["submitted"])}
+                        for x in sorted(hhs, key=lambda x: x["individuals_affected"] or 0, reverse=True)[:10]],
         },
     }
 

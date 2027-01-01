@@ -88,3 +88,32 @@ def test_cpsc_recalls_one_signal_per_recall_with_firm_and_units():
     assert "Rivets can detach. Injuries: None reported" in out[0]["summary"]
     # weekly publisher: a 7-day sweep still looks back 14 days
     assert sweep.window("cpsc_recalls", 7, date(2026, 12, 31)) == (date(2026, 12, 18), date(2026, 12, 31))
+
+
+def test_breaches_keep_state_notices_and_leave_hhs_only_groups_out():
+    groups = {"results": [
+        {"organization": "Clinic", "latest": "2026-12-20", "states": ["washington", "hhs"],
+         "washington": [{"washingtonians_affected": 900, "industry": "Health"}], "california": [],
+         "hhs": [{"individuals_affected": 50_000}]},
+        {"organization": "HHS Only", "latest": "2026-11-20", "states": ["hhs"],
+         "washington": [], "california": [], "hhs": [{"individuals_affected": 7_000}]},
+    ]}
+    with patch.object(sweep.breach_server, "search_breaches", return_value=groups):
+        out = sweep.breaches(date(2026, 12, 1), date(2026, 12, 31))
+    assert [(s["company"], s["size"], s["severity"], s["summary"]) for s in out] == [
+        ("Clinic", 900, 3, "Breach notice in washington; 900 Washington residents; health data")]
+
+
+def test_health_breaches_one_signal_per_hhs_report_in_a_lagged_window():
+    rows = [{"organization": "Kern Medical", "individuals_affected": 286_645, "submitted": date(2026, 11, 20),
+             "breach_type": "Hacking/IT Incident", "entity_type": "Healthcare Provider"},
+            {"organization": "Old Clinic", "individuals_affected": 900, "submitted": date(2026, 9, 1),
+             "breach_type": None, "entity_type": None}]
+    with patch.object(sweep.breach_server, "_hhs_rows", return_value=rows):
+        out = sweep.health_breaches(*sweep.window("health_breaches", 7, date(2026, 12, 31)))
+    assert [(s["company"], s["source"], s["size"], s["severity"]) for s in out] == [
+        ("Kern Medical", "HHS", 286_645, 3)]  # Sept is outside the 60-day window
+    assert "286,645 individuals affected nationally (Hacking/IT Incident" in out[0]["summary"]
+    # a breach in a state list and at HHS is two sources for the same company
+    leads = sweep.rank(out + [sweep.signal("Kern Medical", "state AG", "breach", "", "")])
+    assert leads[0]["sources"] == ["HHS", "state AG"]
