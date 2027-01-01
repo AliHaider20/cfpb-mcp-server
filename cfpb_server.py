@@ -106,8 +106,8 @@ def _bucket_keys(field: str) -> list[str]:
 
 # CFPB renamed its product taxonomy twice -- values stop appearing in April 2017 and
 # August 2023 -- and kept the retired names as live, separate categories. Filtering on
-# one name alone silently omits the rest: "Credit card" returns 376,063 of 607,733
-# complaints, "Payday loan" 5,528 of 81,435. Every value below widens to its whole
+# one name alone silently omits the rest: in Dec 2026 "Credit card" returned about 377k of
+# 608k complaints, "Payday loan" 5.5k of 81k (the figures drift as CFPB reindexes). Every value below widens to its whole
 # group so a count spans all three generations of the name.
 BULLET = "\u2022"   # the API joins Parent•Child in one filter value
 
@@ -429,7 +429,6 @@ def fetch_complaints(
     frm: int = 0,
     size: int = 25,
     sort: str = "created_date_desc",
-    search_after: str | None = None,
     no_aggs: bool = False,
     no_highlight: bool = False,
 ) -> list[dict] | dict:
@@ -461,9 +460,9 @@ def fetch_complaints(
         date_received_min: Earliest date received, ISO format (e.g. '2024-01-01').
         date_received_max: Latest date received, ISO format (e.g. '2024-12-31').
         frm: Pagination start index (0-based).
-        size: Number of results to return (max 100).
+        size: Number of results to return. Keep it small (25): these are examples to
+            cite, not data to count -- use complaint_stats for numbers.
         sort: Sort order. Options: 'created_date_desc', 'created_date_asc', 'relevance_desc', 'relevance_asc'.
-        search_after: Cursor for deep pagination (from _meta.break_points in prior response).
         no_aggs: Omit aggregations from response. Default False.
         no_highlight: Omit search term highlighting. Default False.
     """
@@ -503,7 +502,6 @@ def fetch_complaints(
         "frm": frm,
         "size": size,
         "sort": sort,
-        "search_after": search_after,
         "no_aggs": "true" if no_aggs else None,
         "no_highlight": "true" if no_highlight else None,
     }.items() if v is not None}
