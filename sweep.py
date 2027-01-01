@@ -10,16 +10,22 @@ or cron; it keeps no state between runs.
 import argparse
 import json
 import math
+import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from pathlib import Path
+
+from dotenv import load_dotenv
 
 import breach_server
 import cfpb_server
 import nhtsa_server
 import openfda_server
 import sec_server
+import sued
+
+load_dotenv(Path(__file__).parent / ".env")
 
 REPORTS = Path(__file__).parent / "reports"
 
@@ -180,12 +186,19 @@ def markdown(report: dict, top: int = 25) -> str:
              f"{report['signals']} signals, {len(report['leads'])} companies."]
     if report["errors"]:
         lines += ["", "**Sources that failed:** " + "; ".join(f"{k} ({v})" for k, v in report["errors"].items())]
-    lines += ["", "Signals are allegations, notices and filings, not findings of wrongdoing. "
-                  "Check CourtListener before treating a lead as unfiled.", ""]
+    lines += ["", f"Court check: {report.get('court_check', 'not run')}. No suit found means none in "
+                  "federal RECAP dockets, not that none exists in state court.",
+              "", "Signals are allegations, notices and filings, not findings of wrongdoing.", ""]
     for i, lead in enumerate(report["leads"][:top], 1):
         lines.append(f"## {i}. {lead['company']} (score {lead['score']})")
         lines.append(f"_{'; '.join(lead['reasons'])}_")
         lines += [f"- {s['source']}: {s['summary']} [{s['evidence']}]" for s in lead["signals"]]
+        court = lead.get("court")
+        if court and court.get("error"):
+            lines.append(f"- court check failed: {court['error']}")
+        elif court:
+            lines += [f"- **already sued:** {c['case']} ({c['court']}, filed {c['filed']}) {c['url']}"
+                      for c in court["suits"][:5]] or [f"- no federal suit found since {court['checked_since']}"]
         lines.append("")
     return "\n".join(lines)
 
@@ -193,10 +206,14 @@ def markdown(report: dict, top: int = 25) -> str:
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--days", type=int, default=7)
-    days = p.parse_args().days
-    if not 1 <= days <= 90:
+    p.add_argument("--court-top", type=int, default=10,
+                   help="company leads to check against federal dockets (about 13s each; 0 skips)")
+    args = p.parse_args()
+    if not 1 <= args.days <= 90:
         p.error("--days must be 1-90")
-    report = run(days)
+    report = run(args.days)
+    if args.court_top:
+        report = sued.apply(report, os.getenv("COURTLISTENER_API_TOKEN", ""), company_key, args.court_top)
     REPORTS.mkdir(exist_ok=True)
     stem = REPORTS / f"sweep-{report['until']}"
     stem.with_suffix(".json").write_text(json.dumps(report, indent=1, default=str), encoding="utf-8")
