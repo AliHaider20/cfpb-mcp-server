@@ -135,3 +135,11 @@ def test_stats_counts_california_and_hhs():
                                      "Healthcare Provider": {"notices": 1, "affected": 117810}}
     assert [x["organization"] for x in hhs["largest"]] == ["Vagaro, Inc.", "Valley Family Health Care, Inc."]
     assert hhs["largest"][0]["submitted"] == "2026-12-28"
+
+
+def test_wa_retries_a_server_error_once():
+    bad, good = MagicMock(status_code=500), MagicMock(status_code=200)
+    good.json.return_value = WA
+    with patch.object(s.SESSION, "get", side_effect=[bad, good]) as get, patch.object(s.time, "sleep"):
+        assert s._wa({"$limit": 1}) == WA
+    assert get.call_count == 2
