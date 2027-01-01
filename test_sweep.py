@@ -71,3 +71,19 @@ def test_recall_units_parsed_from_quantity_text():
     with patch.object(sweep.openfda_server, "search_recalls", return_value=recalls):
         out = sweep.recalls(date(2026, 12, 1), date(2026, 12, 31))
     assert [s["size"] for s in out[:2]] == [11031, None]
+
+
+def test_breach_size_takes_the_larger_of_washington_and_hhs():
+    groups = {"results": [
+        {"organization": "Clinic", "latest": "2026-12-20", "states": ["washington", "hhs"],
+         "washington": [{"washingtonians_affected": 900, "industry": "Business"}],
+         "hhs": [{"individuals_affected": 50_000}, {"individuals_affected": None}]},
+        {"organization": "Shop", "latest": "2026-12-19", "states": ["washington"],
+         "washington": [{"washingtonians_affected": 1200, "industry": "Business"}], "hhs": []},
+    ]}
+    with patch.object(sweep.breach_server, "search_breaches", return_value=groups):
+        clinic, shop = sweep.breaches(date(2026, 12, 1), date(2026, 12, 31))
+    assert (clinic["size"], clinic["severity"]) == (50_000, 3)
+    assert clinic["summary"] == ("Breach notice in washington, hhs; 900 Washington residents; "
+                                 "50,000 individuals affected nationally; health data")
+    assert (shop["size"], shop["severity"], shop["summary"]) == (1200, 2, "Breach notice in washington; 1,200 Washington residents")

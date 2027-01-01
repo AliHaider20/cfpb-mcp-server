@@ -56,16 +56,23 @@ def signal(company, source, kind, summary, evidence, size=None, momentum=None, s
 
 # ---------- sources ----------
 def breaches(since: date, until: date) -> list[dict]:
+    # shortcut: HHS posts notices about five weeks after submission, so short windows rarely
+    # include HHS, and the 100 newest organizations push its older dates out of long ones;
+    # give HHS its own lagged, uncapped window if sweeps should catch health breaches.
     out = []
     for g in breach_server.search_breaches(since=str(since), until=str(until), size=100)["results"]:
         wa = g["washington"][0] if g["washington"] else {}
         people = wa.get("washingtonians_affected")
-        sensitive = wa.get("industry") in SENSITIVE_INDUSTRIES
+        national = max((n["individuals_affected"] or 0 for n in g["hhs"]), default=0)
+        health = bool(g["hhs"])  # HHS only lists breaches of health data
+        sensitive = health or wa.get("industry") in SENSITIVE_INDUSTRIES
         out.append(signal(
-            g["organization"], "state AG", "breach", severity=3 if sensitive else 2, size=people,
+            g["organization"], "state AG / HHS", "breach", severity=3 if sensitive else 2,
+            size=max(people or 0, national) or None,
             summary=f"Breach notice in {', '.join(g['states'])}"
                     + (f"; {people:,} Washington residents" if people else "")
-                    + (f"; {wa['industry'].lower()} data" if sensitive else ""),
+                    + (f"; {national:,} individuals affected nationally" if national else "")
+                    + ("; health data" if health else f"; {wa['industry'].lower()} data" if sensitive else ""),
             evidence=g["latest"]))
     return out
 
