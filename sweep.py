@@ -21,6 +21,7 @@ from dotenv import load_dotenv
 import breach_server
 import cfpb_server
 import cpsc_server
+import news
 import nhtsa_server
 import openfda_server
 import sec_server
@@ -216,7 +217,8 @@ def markdown(report: dict, top: int = 25) -> str:
              f"{report['signals']} signals, {len(report['leads'])} companies."]
     if report["errors"]:
         lines += ["", "**Sources that failed:** " + "; ".join(f"{k} ({v})" for k, v in report["errors"].items())]
-    lines += ["", f"Court check: {report.get('court_check', 'not run')}. No suit found means none in "
+    lines += ["", f"News check: {report.get('news_check', 'not run')}.",
+              "", f"Court check: {report.get('court_check', 'not run')}. No suit found means none in "
                   "federal RECAP dockets, not that none exists in state court.",
               "", "Signals are allegations, notices and filings, not findings of wrongdoing.", ""]
     if "previous_run" in report:
@@ -239,6 +241,10 @@ def markdown(report: dict, top: int = 25) -> str:
         elif court:
             lines += [f"- **already sued:** {c['case']} ({c['court']}, filed {c['filed']}) {c['url']}"
                       for c in court["suits"][:5]] or [f"- no federal suit found since {court['checked_since']}"]
+        if n := lead.get("news"):
+            lines.append(f"- news check failed: {n['error']}" if "error" in n else
+                         f"- news, last {news.LOOKBACK_DAYS} days: {n['total']:,} articles, "
+                         f"spike ratio {n['spike_ratio'] or 'n/a'}, peak day {n['peak_day'] or 'n/a'}")
         lines.append("")
     return "\n".join(lines)
 
@@ -248,12 +254,16 @@ def main():
     p.add_argument("--days", type=int, default=7)
     p.add_argument("--court-top", type=int, default=10,
                    help="company leads to check against federal dockets (about 13s each; 0 skips)")
+    p.add_argument("--news-top", type=int, default=5,
+                   help="company leads to check for a GDELT news spike (about 6s each; 0 skips)")
     args = p.parse_args()
     if not 1 <= args.days <= 90:
         p.error("--days must be 1-90")
     report = run(args.days)
     if args.court_top:
         report = sued.apply(report, os.getenv("COURTLISTENER_API_TOKEN", ""), company_key, args.court_top)
+    if args.news_top:
+        report = news.apply(report, args.news_top)
     REPORTS.mkdir(exist_ok=True)
     history = REPORTS / "history.sqlite"
     store.annotate(history, report, company_key)
