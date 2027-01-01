@@ -71,6 +71,8 @@ Where to look, by kind of harm:
   vehicle_recalls, search_investigations, vehicle_models (NHTSA).
 - Drugs, medical devices, food -> adverse_event_stats, fetch_adverse_events,
   search_recalls (openFDA).
+- Consumer products (toys, children's gear, appliances, furniture, electronics) ->
+  search_product_recalls (CPSC).
 - Securities fraud -> company_red_flags, search_filings (SEC EDGAR).
 - Data breaches -> search_breaches, breach_stats (state Attorney General notices).
 - Is it in the news and growing -> search_news, news_volume (GDELT).
@@ -112,6 +114,7 @@ async def main():
         "openfda": stdio("openfda_server.py", "OPENFDA_API_KEY"),
         "breaches": stdio("breach_server.py"),
         "news": stdio("gdelt_server.py"),
+        "cpsc": stdio("cpsc_server.py"),
         **courtlistener_server(),
     })
 

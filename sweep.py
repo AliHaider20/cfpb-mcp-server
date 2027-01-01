@@ -20,6 +20,7 @@ from dotenv import load_dotenv
 
 import breach_server
 import cfpb_server
+import cpsc_server
 import nhtsa_server
 import openfda_server
 import sec_server
@@ -30,7 +31,8 @@ load_dotenv(Path(__file__).parent / ".env")
 REPORTS = Path(__file__).parent / "reports"
 
 # 3 = the company's own admission of a problem, 2 = a regulator or mandatory notice, 1 = complaints.
-SEVERITY = {"restatement": 3, "class_i_recall": 3, "breach": 2, "investigation": 2, "complaint_spike": 1}
+SEVERITY = {"restatement": 3, "class_i_recall": 3, "breach": 2, "investigation": 2, "complaint_spike": 1,
+            "product_recall": 3}
 SENSITIVE_INDUSTRIES = {"Health", "Finance"}
 MIN_SPIKE_COMPLAINTS = 100  # ignore ratios on tiny counts
 MIN_SPIKE_RATIO = 1.5
@@ -38,7 +40,8 @@ MIN_SPIKE_RATIO = 1.5
 # openFDA posts recalls weekly or slower. Shift or widen their windows so recent gaps
 # don't read as drops or silence.
 LAG_DAYS = {"complaint_spikes": 15}
-MIN_DAYS = {"recalls": 30}
+MIN_DAYS = {"recalls": 30,
+            "cpsc_recalls": 14}  # CPSC posts weekly (Thursdays) and skips holiday weeks
 
 
 def company_key(name: str) -> str:
@@ -92,6 +95,15 @@ def recalls(since: date, until: date) -> list[dict]:
     return out
 
 
+def cpsc_recalls(since: date, until: date) -> list[dict]:
+    # Every recall in the window: the CPSC API returns all matches, so nothing is capped here.
+    return [signal(x["firm"] or x["title"], "CPSC", "product_recall", size=x["units"],
+                   summary=f"CPSC recall {x['recall_number']} ({x['date']}): {x['hazard'][:160]} "
+                           f"Injuries: {x['injuries'][:120]}",
+                   evidence=x["url"] or x["recall_number"])
+            for x in map(cpsc_server._row, cpsc_server._recalls(start_date=str(since), end_date=str(until)))]
+
+
 def investigations(since: date, until: date) -> list[dict]:
     # NHTSA records name the vehicle only in free text, so they stand alone rather than join a company.
     return [signal(f"Vehicle: {r.get('subject')}", "NHTSA", "investigation",
@@ -122,7 +134,8 @@ def complaint_spikes(since: date, until: date) -> list[dict]:
 
 
 SOURCES = {"breaches": breaches, "restatements": restatements, "recalls": recalls,
-           "investigations": investigations, "complaint_spikes": complaint_spikes}
+           "investigations": investigations, "complaint_spikes": complaint_spikes,
+           "cpsc_recalls": cpsc_recalls}
 
 
 # ---------- scoring ----------
