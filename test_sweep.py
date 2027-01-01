@@ -71,3 +71,20 @@ def test_recall_units_parsed_from_quantity_text():
     with patch.object(sweep.openfda_server, "search_recalls", return_value=recalls):
         out = sweep.recalls(date(2026, 12, 1), date(2026, 12, 31))
     assert [s["size"] for s in out[:2]] == [11031, None]
+
+
+def test_cpsc_recalls_one_signal_per_recall_with_firm_and_units():
+    raw = [{"RecallID": 1, "RecallNumber": "27162", "RecallDate": "2026-12-31T00:00:00", "URL": "https://cpsc/1",
+            "Title": "Amazon Recalls Kids' Clogs Due to Choking Hazard",
+            "Products": [{"Name": "Clogs", "NumberOfUnits": "About 5,633 (In addition, about 14 were sold in Canada)"}],
+            "Hazards": [{"Name": "Rivets can detach."}], "Injuries": [{"Name": "None reported"}]},
+           {"RecallID": 2, "RecallNumber": "27163", "RecallDate": "2026-12-31T00:00:00", "URL": None,
+            "Title": "Heaters Recalled Due to Fire Hazard", "Products": [{"NumberOfUnits": ""}]}]
+    with patch.object(sweep.cpsc_server, "_get", return_value=raw) as get:
+        out = sweep.cpsc_recalls(date(2026, 12, 18), date(2026, 12, 31))
+    get.assert_called_once_with(RecallDateStart="2026-12-18", RecallDateEnd="2026-12-31")
+    assert [(s["company"], s["size"], s["severity"], s["evidence"]) for s in out] == [
+        ("Amazon", 5633, 3, "https://cpsc/1"), ("Heaters Recalled Due to Fire Hazard", None, 3, "27163")]
+    assert "Rivets can detach. Injuries: None reported" in out[0]["summary"]
+    # weekly publisher: a 7-day sweep still looks back 14 days
+    assert sweep.window("cpsc_recalls", 7, date(2026, 12, 31)) == (date(2026, 12, 18), date(2026, 12, 31))
