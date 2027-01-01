@@ -137,9 +137,14 @@ def test_stats_counts_california_and_hhs():
     assert hhs["largest"][0]["submitted"] == "2026-12-28"
 
 
-def test_wa_retries_a_server_error_once():
+def test_wa_retries_server_errors_then_gives_up():
     bad, good = MagicMock(status_code=500), MagicMock(status_code=200)
+    bad.raise_for_status.side_effect = s.requests.HTTPError("500")
     good.json.return_value = WA
     with patch.object(s.SESSION, "get", side_effect=[bad, good]) as get, patch.object(s.time, "sleep"):
         assert s._wa({"$limit": 1}) == WA
     assert get.call_count == 2
+    with patch.object(s.SESSION, "get", return_value=bad) as get, patch.object(s.time, "sleep"):
+        with pytest.raises(s.requests.HTTPError):
+            s._wa({"$limit": 1})
+    assert get.call_count == 3

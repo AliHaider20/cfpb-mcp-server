@@ -93,10 +93,12 @@ def _us_date(value: str) -> date | None:
 
 # ---------- Washington (Socrata: filtering and counting happen server-side) ----------
 def _wa(params: dict) -> list[dict]:
-    r = SESSION.get(WA_API, params=params, timeout=60)
-    if r.status_code >= 500:  # data.wa.gov has brief 500 outages; one retry rides most of them out
-        time.sleep(5)
+    # data.wa.gov answers the same query with a random 500 about half the time on bad days.
+    for wait in (3, 6, 0):
         r = SESSION.get(WA_API, params=params, timeout=60)
+        if r.status_code < 500 or not wait:
+            break
+        time.sleep(wait)
     r.raise_for_status()
     return r.json()
 
