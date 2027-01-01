@@ -1,9 +1,9 @@
-# MCP server (cfpb_server.py) — these three are all it needs
+# MCP servers (*_server.py) — these three are all they need
 fastmcp>=3.4,<4
 requests>=2.31
 rapidfuzz>=3.6
 
-# Agent chat loop (main.py) only
+# Agent chat loop (main.py) and the daily sweep (sweep.py)
 deepagents
 langchain-mcp-adapters
 langchain-openrouter

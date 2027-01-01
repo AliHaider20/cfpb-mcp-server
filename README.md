@@ -1,108 +1,38 @@
-# CFPB Complaint MCP Server
+# Class Action Signal Finder
 
-Search the [CFPB consumer complaint database](https://www.consumerfinance.gov/data-research/consumer-complaints/)
-from Claude, or any other MCP client, in plain language.
+Finds early, checkable signs that many people were harmed the same way by the same
+company, using only free public data, and checks whether anyone has already sued.
 
-- Filter complaints by company, product, issue, state and date
-- Company names are fuzzy-matched, so you don't need the exact legal name
-- Counts and rankings cover every matching complaint, not a sample
+It has three parts:
 
----
+- **MCP servers**, one per data source. Use them from Claude or any other MCP client,
+  or through the agent below.
+- **A research agent** (`main.py`) you can ask questions in plain language.
+- **A daily sweep** (`sweep.py`) that collects new signals from every source, scores
+  each company and writes a ranked list of leads.
 
-## Two ways to use this
-
-**Option 1 — add it to an AI assistant you already use.** One command. No clone, no
-`pip install`, no API key. **Most people want this.**
-
-**Option 2 — run the chat agent in this repo.** A terminal chat loop. Needs Python, a
-`pip install`, and your own OpenRouter key.
-
-Pick one; you never need both.
+Everything it finds is an allegation, a report, a notice or a filing, never a finding
+of wrongdoing. Each number comes from the source's own count and each claim cites a
+record you can check.
 
 ---
 
-# Option 1 — Add it to your AI assistant
+## Sources
 
-## Install uv
-
-Skip if `uv --version` already works.
-
-```bash
-# macOS / Linux
-curl -LsSf https://astral.sh/uv/install.sh | sh
-```
-
-```powershell
-# Windows PowerShell
-powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
-```
-
-Open a new terminal afterwards so `uv` is on your `PATH`.
-
-## Claude Code
-
-```bash
-claude mcp add cfpb -- uv run https://raw.githubusercontent.com/AliHaider20/cfpb-mcp-server/main/cfpb_server.py
-```
-
-Run `/mcp` in a session to confirm it connected. If it says
-`MCP server cfpb already exists`, run `claude mcp remove cfpb` first.
-
-## Claude Desktop
-
-Settings -> Developer -> Edit Config, then:
-
-```json
-{
-  "mcpServers": {
-    "cfpb": {
-      "command": "uv",
-      "args": ["run", "https://raw.githubusercontent.com/AliHaider20/cfpb-mcp-server/main/cfpb_server.py"]
-    }
-  }
-}
-```
-
-Quit Claude Desktop completely (tray icon -> Quit, not just the window) and reopen it.
-
-If it shows as failed, replace `"uv"` with its full path — GUI apps often don't inherit
-your shell's `PATH`. Find it with `which uv` or `where.exe uv`.
-
-## Cursor, Cline, Windsurf, Zed and others
-
-Same `mcpServers` block as above; only the config file's location differs.
-
-## Try it
-
-```
-What are the top issues in Wells Fargo mortgage complaints since 2023?
-Compare how Equifax, Experian and TransUnion resolve credit reporting complaints
-Which states file the most complaints about Navient?
-Show me complaint 9999997
-```
-
-Complaints are unverified consumer allegations, not findings of fact.
-
-## Running your own copy
-
-To point your client at a local file instead of GitHub:
-
-```bash
-git clone https://github.com/AliHaider20/cfpb-mcp-server
-cd cfpb-mcp-server
-claude mcp add cfpb -- uv run --no-project "$(pwd)/cfpb_server.py"
-```
-
-On Windows PowerShell, use `"$PWD\cfpb_server.py"`. Or without uv:
-
-```bash
-pip install fastmcp requests rapidfuzz
-claude mcp add cfpb -- python "$(pwd)/cfpb_server.py"
-```
+| Source | Server | What it shows | Key |
+|---|---|---|---|
+| CFPB consumer complaints | `cfpb_server.py` | complaints about banks, lenders, credit bureaus and debt collectors | none |
+| FCC + FTC Do Not Call | `tcpa_server.py` | robocall, spam text and junk fax complaints (TCPA) | `FTC_API_KEY` (free, [api.data.gov](https://api.data.gov/signup/)) |
+| NHTSA | `nhtsa_server.py` | vehicle complaints, recalls and defect investigations | none |
+| openFDA | `openfda_server.py` | drug and device adverse events; drug, device and food recalls | optional `OPENFDA_API_KEY` |
+| SEC EDGAR | `sec_server.py` | restatements (8-K Item 4.02), late filings, auditor and executive changes | `SEC_USER_AGENT` (your name and email; SEC requires it) |
+| State Attorneys General | `breach_server.py` | data breach notices from Washington (people affected) and California | none |
+| GDELT | `gdelt_server.py` | worldwide news coverage and daily volume, last 3 months | none |
+| CourtListener | hosted by Free Law Project | federal dockets: has anyone already sued? | `COURTLISTENER_API_TOKEN` (free, [courtlistener.com](https://www.courtlistener.com/help/api/rest/)) |
 
 ---
 
-# Option 2 — Run the chat agent in this repo
+## Setup
 
 ```bash
 git clone https://github.com/AliHaider20/cfpb-mcp-server
@@ -111,32 +41,120 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
-Put your OpenRouter key in `.env` as `OPENROUTER_API_KEY`. The Langfuse keys are
-optional.
+Fill in `.env`:
+
+| Variable | Needed for |
+|---|---|
+| `OPENROUTER_API_KEY` | the chat agent (**required** for `main.py`) |
+| `COURTLISTENER_API_TOKEN` | the already-sued check and CourtListener tools; without it they are skipped |
+| `FTC_API_KEY` | FTC Do Not Call complaints |
+| `SEC_USER_AGENT` | SEC EDGAR, e.g. `"Jane Doe jane@example.com"` |
+| `OPENFDA_API_KEY` | optional; raises openFDA's limit from 1,000 to 120,000 calls a day |
+| `LANGFUSE_*` | optional tracing of agent runs |
+
+---
+
+## The research agent
 
 ```bash
 python main.py
 ```
 
-Ask the same questions as above. Type `exit` or `quit` to stop.
+Ask in plain language. Type `exit` to stop.
 
-| Variable | Description |
-|----------|-------------|
-| `OPENROUTER_API_KEY` | OpenRouter key — **required** |
-| `LANGFUSE_SECRET_KEY` | Langfuse secret key — optional |
-| `LANGFUSE_PUBLIC_KEY` | Langfuse public key — optional |
-| `LANGFUSE_BASE_URL` | Langfuse host (default: `https://us.cloud.langfuse.com`) |
+```
+Is anything brewing with Impella heart pumps?
+Which companies reported data breaches this month, and has anyone sued them?
+Has Super Micro Computer restated its financials or changed auditors?
+How many robocall complaints name 217-863-7210 this year?
+What are the top issues in Wells Fargo mortgage complaints since 2023?
+```
+
+The agent picks sources by the kind of harm, takes every number from the source's own
+count, cites record ids, asks you when a company name is ambiguous, and checks
+CourtListener before calling anything a new lead.
+
+## The daily sweep
+
+```bash
+python sweep.py                     # last 7 days
+python sweep.py --days 30 --court-top 10
+```
+
+It writes `reports/sweep-YYYY-MM-DD.md` (ranked leads with the reason behind every
+point and links to the evidence) and a `.json` with the same data.
+
+**Signals collected**
+
+| Signal | Source | Severity |
+|---|---|---|
+| 8-K Item 4.02 (earlier financial statements can't be relied on) | SEC EDGAR | 3 |
+| Class I recall (drug, device, food) | openFDA | 3 |
+| Breach notice (3 if health or financial data) | state AGs | 2–3 |
+| Defect investigation opened | NHTSA | 2 |
+| Complaint spike: 100+ complaints and 1.5x the previous window | CFPB | 1 |
+
+**Score** = severity × 10 + 5 × log10(size) + momentum (3 × spike ratio, capped) +
+10 for each extra source naming the same company. Leads already sued in federal court
+(CourtListener, checked for the top `--court-top` leads) are halved, because a filed
+case is late or crowded.
+
+CFPB publishes complaints up to 15 days late and openFDA posts recalls weekly, so the
+sweep shifts or widens those sources' windows; otherwise recent gaps would read as
+drops or silence. A failing source is reported and the rest of the sweep still runs.
+
+**Run it every day** (Windows):
+
+```powershell
+schtasks /Create /SC DAILY /ST 07:00 /TN ClassActionSweep /TR "python \"C:\path\to\repo\sweep.py\""
+```
+
+or with cron: `0 7 * * * cd /path/to/repo && python sweep.py`.
 
 ---
 
-# Tools
+## Use the servers from your own AI assistant
 
-| Tool | Description |
-|------|-------------|
-| `fetch_complaints` | Search with filters, returns a page of records |
-| `complaint_stats` | Totals and breakdowns across all matching complaints |
-| `fetch_complaint_by_id` | Fetch a single complaint by ID |
-| `valid_filter_values` | List the exact values a filter field accepts |
-| `find_company` | Look up how a company is named in the database |
+Each server is a single file with its dependencies declared inline, so
+[uv](https://docs.astral.sh/uv/) can run it without a `pip install`:
 
-Also exposed as a resource: `cfpb://values/{field}`, for clients that read resources.
+```bash
+claude mcp add cfpb -- uv run --no-project "$(pwd)/cfpb_server.py"
+claude mcp add nhtsa -- uv run --no-project "$(pwd)/nhtsa_server.py"
+claude mcp add sec -e SEC_USER_AGENT="Jane Doe jane@example.com" -- uv run --no-project "$(pwd)/sec_server.py"
+```
+
+For Claude Desktop, Cursor, Cline, Windsurf or Zed, add the same command to the
+`mcpServers` block of the client's config:
+
+```json
+{
+  "mcpServers": {
+    "cfpb": { "command": "uv", "args": ["run", "--no-project", "/path/to/repo/cfpb_server.py"] }
+  }
+}
+```
+
+The CFPB server also runs straight from GitHub:
+`claude mcp add cfpb -- uv run https://raw.githubusercontent.com/AliHaider20/cfpb-mcp-server/main/cfpb_server.py`.
+
+---
+
+## Tests
+
+```bash
+python -m pytest -q
+```
+
+Unit tests need no network. `CFPB_LIVE=1` adds a live CFPB check.
+
+## Limits worth knowing
+
+- **Rate limits:** CourtListener search allows 5 requests a minute, so the already-sued
+  check takes about 13 seconds per lead. GDELT allows one request every 5 seconds and
+  sometimes throttles a connection for longer. The FTC demo key allows 10 calls a day.
+- **Coverage:** the court check covers federal dockets only. Maine's breach list blocks
+  automated access and is not used. NHTSA investigations name the vehicle only in free
+  text, so they don't join other signals about the same company.
+- **Allegations:** complaints, adverse event reports, breach notices and news are
+  unverified. A lead is a reason to look closer, not proof.
