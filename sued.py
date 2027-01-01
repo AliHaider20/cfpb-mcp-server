@@ -26,12 +26,14 @@ def _defendant_side(case_name: str) -> str:
     return parts[1] if len(parts) == 2 else ""
 
 
-def check(session: requests.Session, key: str, filed_after: date) -> dict:
-    """Dockets filed since `filed_after` with `key` (a company_key) on the defendant side."""
+def check(session: requests.Session, key: str, filed_after: date, filed_before: date | None = None) -> dict:
+    """Dockets filed since `filed_after` (and up to `filed_before`, if given) with `key`
+    (a company_key) on the defendant side."""
+    params = {"type": "r", "q": f'caseName:("{key}")', "filed_after": str(filed_after), "order_by": "dateFiled desc"}
+    if filed_before:
+        params["filed_before"] = str(filed_before)
     for attempt in range(2):
-        r = session.get(SEARCH, params={"type": "r", "q": f'caseName:("{key}")',
-                                        "filed_after": str(filed_after), "order_by": "dateFiled desc"},
-                        timeout=60)
+        r = session.get(SEARCH, params=params, timeout=60)
         if r.status_code != 429:
             break
         time.sleep(int(r.headers.get("Retry-After") or 60))
