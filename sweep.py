@@ -5,7 +5,7 @@ score each company and write a ranked report.
     python sweep.py --days 30
 
 Writes reports/sweep-YYYY-MM-DD.json and .md. Run it once a day from Task Scheduler
-or cron; it keeps no state between runs.
+or cron; reports/history.sqlite remembers earlier runs so each report marks what is new.
 """
 import argparse
 import json
@@ -23,6 +23,7 @@ import cfpb_server
 import nhtsa_server
 import openfda_server
 import sec_server
+import store
 import sued
 
 load_dotenv(Path(__file__).parent / ".env")
@@ -189,8 +190,18 @@ def markdown(report: dict, top: int = 25) -> str:
     lines += ["", f"Court check: {report.get('court_check', 'not run')}. No suit found means none in "
                   "federal RECAP dockets, not that none exists in state court.",
               "", "Signals are allegations, notices and filings, not findings of wrongdoing.", ""]
+    if "previous_run" in report:
+        new = [l for l in report["leads"] if l["is_new"]]
+        more = [l for l in report["leads"] if not l["is_new"] and l["new_evidence"]]
+        lines += [f"## New since last run ({report['previous_run'] or 'none, this is the first'}): "
+                  f"{len(new)} new companies, {len(more)} with new evidence", ""]
+        lines += [f"- NEW: {l['company']} (score {l['score']})" for l in new[:top]]
+        lines += [f"- {l['company']}: new evidence {', '.join(map(str, l['new_evidence']))}" for l in more[:top]]
+        lines.append("")
     for i, lead in enumerate(report["leads"][:top], 1):
-        lines.append(f"## {i}. {lead['company']} (score {lead['score']})")
+        prev = lead.get("previous_score")
+        change = "" if prev is None else f", {lead['score'] - prev:+d} vs last run"
+        lines.append(f"## {i}. {'NEW: ' if lead.get('is_new') else ''}{lead['company']} (score {lead['score']}{change})")
         lines.append(f"_{'; '.join(lead['reasons'])}_")
         lines += [f"- {s['source']}: {s['summary']} [{s['evidence']}]" for s in lead["signals"]]
         court = lead.get("court")
@@ -215,9 +226,12 @@ def main():
     if args.court_top:
         report = sued.apply(report, os.getenv("COURTLISTENER_API_TOKEN", ""), company_key, args.court_top)
     REPORTS.mkdir(exist_ok=True)
+    history = REPORTS / "history.sqlite"
+    store.annotate(history, report, company_key)
     stem = REPORTS / f"sweep-{report['until']}"
     stem.with_suffix(".json").write_text(json.dumps(report, indent=1, default=str), encoding="utf-8")
     stem.with_suffix(".md").write_text(markdown(report), encoding="utf-8")
+    store.save(history, report, company_key)  # after the files, so a failed write is not remembered
     print(f"{report['signals']} signals, {len(report['leads'])} companies -> {stem}.md")
     for name, err in report["errors"].items():
         print(f"  {name} failed: {err}")
