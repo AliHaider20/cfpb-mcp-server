@@ -122,6 +122,25 @@ schtasks /Create /SC DAILY /ST 07:00 /TN ClassActionSweep /TR "python \"C:\path\
 
 or with cron: `0 7 * * * cd /path/to/repo && python sweep.py`.
 
+## Back-test the scoring
+
+```bash
+python evaluate.py                                  # 1st of each month, 2026-06 to 2026-10
+python evaluate.py --dates 2026-09-01,2026-10-01 --n 5
+```
+
+For each past date it replays the sweep, then asks CourtListener whether the top-N and
+bottom-N leads were sued in federal court within 90 days. It writes
+`reports/eval-YYYY-MM-DD.md` and `.json`. Each lookup takes at least 13 seconds because
+of CourtListener's rate limit, so the default run (80 lookups) takes about 20 minutes.
+
+First result (Dec 2026): the top 8 leads were later sued 16 times out of 40, the bottom
+8 only 5 out of 40, and the top group led on every date. Most of that gap comes from
+the kind of signal: the top slots are mostly Class I recalls from large device makers
+that are sued often anyway, while the bottom slots are small breach notices. Breach
+leads alone were too few to tell. CFPB spikes replay less honestly, because complaints
+published since the as-of date inflate past counts.
+
 ---
 
 ## Use the servers from your own AI assistant
