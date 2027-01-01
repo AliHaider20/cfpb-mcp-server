@@ -26,7 +26,8 @@ record you can check.
 | NHTSA | `nhtsa_server.py` | vehicle complaints, recalls and defect investigations | none |
 | openFDA | `openfda_server.py` | drug and device adverse events; drug, device and food recalls | optional `OPENFDA_API_KEY` |
 | SEC EDGAR | `sec_server.py` | restatements (8-K Item 4.02), late filings, auditor and executive changes | `SEC_USER_AGENT` (your name and email; SEC requires it) |
-| State Attorneys General | `breach_server.py` | data breach notices from Washington (people affected) and California | none |
+| State Attorneys General + HHS | `breach_server.py` | data breach notices from Washington (residents affected), California, and the federal HHS health breach list (people affected nationally) | none |
+| CPSC | `cpsc_server.py` | consumer product recalls: hazards, injuries, units, remedies | none |
 | GDELT | `gdelt_server.py` | worldwide news coverage and daily volume, last 3 months | none |
 | CourtListener | hosted by Free Law Project | federal dockets: has anyone already sued? | `COURTLISTENER_API_TOKEN` (free, [courtlistener.com](https://www.courtlistener.com/help/api/rest/)) |
 
@@ -78,11 +79,14 @@ CourtListener before calling anything a new lead.
 
 ```bash
 python sweep.py                     # last 7 days
-python sweep.py --days 30 --court-top 10
+python sweep.py --days 30 --court-top 10 --news-top 5
 ```
 
 It writes `reports/sweep-YYYY-MM-DD.md` (ranked leads with the reason behind every
-point and links to the evidence) and a `.json` with the same data.
+point and links to the evidence) and a `.json` with the same data. Every run is also
+saved to `reports/history.sqlite`, so each report marks **NEW** leads, shows each
+score's change since the last earlier day, and opens with a "New since last run"
+section. Re-running the same day rebuilds the same report.
 
 **Signals collected**
 
@@ -90,18 +94,25 @@ point and links to the evidence) and a `.json` with the same data.
 |---|---|---|
 | 8-K Item 4.02 (earlier financial statements can't be relied on) | SEC EDGAR | 3 |
 | Class I recall (drug, device, food) | openFDA | 3 |
+| Consumer product recall | CPSC | 3 |
+| Health data breach report (500+ people) | HHS | 3 |
 | Breach notice (3 if health or financial data) | state AGs | 2–3 |
 | Defect investigation opened | NHTSA | 2 |
 | Complaint spike: 100+ complaints and 1.5x the previous window | CFPB | 1 |
 
 **Score** = severity × 10 + 5 × log10(size) + momentum (3 × spike ratio, capped) +
-10 for each extra source naming the same company. Leads already sued in federal court
-(CourtListener, checked for the top `--court-top` leads) are halved, because a filed
-case is late or crowded.
+10 for each extra source naming the same company. Then two checks on the top leads:
 
-CFPB publishes complaints up to 15 days late and openFDA posts recalls weekly, so the
-sweep shifts or widens those sources' windows; otherwise recent gaps would read as
-drops or silence. A failing source is reported and the rest of the sweep still runs.
+- **News** (`--news-top`, default 5): a GDELT news spike of 2x or more, on at least 10
+  articles in the last week, adds up to 18 points.
+- **Already sued** (`--court-top`, default 10): a lead already sued in federal court
+  (CourtListener) is halved, because a filed case is late or crowded.
+
+Sources publish late: CFPB holds complaints up to 15 days, openFDA and CPSC post
+recalls weekly, and HHS posts breach reports about five weeks after they are filed. The
+sweep shifts or widens those windows so recent gaps don't read as drops or silence;
+the history keeps the wider windows from repeating leads as new. A failing source is
+reported and the rest of the sweep still runs.
 
 **Run it every day** (Windows):
 
@@ -152,9 +163,13 @@ Unit tests need no network. `CFPB_LIVE=1` adds a live CFPB check.
 
 - **Rate limits:** CourtListener search allows 5 requests a minute, so the already-sued
   check takes about 13 seconds per lead. GDELT allows one request every 5 seconds and
-  sometimes throttles a connection for longer. The FTC demo key allows 10 calls a day.
+  often throttles a connection for minutes; the news check then stops and the report
+  says so. The FTC demo key allows 10 calls a day. The HHS list takes about 15 seconds
+  to download and is cached for a day.
 - **Coverage:** the court check covers federal dockets only. Maine's breach list blocks
-  automated access and is not used. NHTSA investigations name the vehicle only in free
-  text, so they don't join other signals about the same company.
+  automated access and is not used. HHS totals can count one incident twice when a
+  business associate and its clients both report it. CPSC search matches recall titles
+  only, and there is no public API for CPSC injury reports. NHTSA investigations name
+  the vehicle only in free text, so they don't join other signals about the same company.
 - **Allegations:** complaints, adverse event reports, breach notices and news are
   unverified. A lead is a reason to look closer, not proof.
