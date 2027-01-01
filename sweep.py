@@ -1,0 +1,210 @@
+"""Daily sweep: pull new class action signals from every source, group them by company,
+score each company and write a ranked report.
+
+    python sweep.py              # last 7 days
+    python sweep.py --days 30
+
+Writes reports/sweep-YYYY-MM-DD.json and .md. Run it once a day from Task Scheduler
+or cron; it keeps no state between runs.
+"""
+import argparse
+import json
+import math
+import re
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, timedelta
+from pathlib import Path
+
+import breach_server
+import cfpb_server
+import nhtsa_server
+import openfda_server
+import sec_server
+
+REPORTS = Path(__file__).parent / "reports"
+
+# 3 = the company's own admission of a problem, 2 = a regulator or mandatory notice, 1 = complaints.
+SEVERITY = {"restatement": 3, "class_i_recall": 3, "breach": 2, "investigation": 2, "complaint_spike": 1}
+SENSITIVE_INDUSTRIES = {"Health", "Finance"}
+MIN_SPIKE_COMPLAINTS = 100  # ignore ratios on tiny counts
+MIN_SPIKE_RATIO = 1.5
+# Sources publish late: CFPB holds complaints up to 15 days for the company's response, and
+# openFDA posts recalls weekly or slower. Shift or widen their windows so recent gaps
+# don't read as drops or silence.
+LAG_DAYS = {"complaint_spikes": 15}
+MIN_DAYS = {"recalls": 30}
+
+
+def company_key(name: str) -> str:
+    """Join one company's records across sources: drop SEC's "(TICKER) (CIK ...)" tail and legal suffixes."""
+    name = re.sub(r"\s*\(.*$", "", name or "")
+    name = re.sub(r"(?i)\bnational association\b", "", name)
+    return breach_server._norm(name) or name.lower()
+
+
+def signal(company, source, kind, summary, evidence, size=None, momentum=None, severity=None):
+    return {"company": company.strip(), "source": source, "kind": kind,
+            "severity": severity or SEVERITY[kind], "size": size, "momentum": momentum,
+            "summary": summary, "evidence": evidence}
+
+
+# ---------- sources ----------
+def breaches(since: date, until: date) -> list[dict]:
+    out = []
+    for g in breach_server.search_breaches(since=str(since), until=str(until), size=100)["results"]:
+        wa = g["washington"][0] if g["washington"] else {}
+        people = wa.get("washingtonians_affected")
+        sensitive = wa.get("industry") in SENSITIVE_INDUSTRIES
+        out.append(signal(
+            g["organization"], "state AG", "breach", severity=3 if sensitive else 2, size=people,
+            summary=f"Breach notice in {', '.join(g['states'])}"
+                    + (f"; {people:,} Washington residents" if people else "")
+                    + (f"; {wa['industry'].lower()} data" if sensitive else ""),
+            evidence=g["latest"]))
+    return out
+
+
+def restatements(since: date, until: date) -> list[dict]:
+    r = sec_server.search_filings(query='"Item 4.02"', forms="8-K,8-K/A",
+                                  start_date=str(since), end_date=str(until), size=50)
+    return [signal(f["company"], "SEC EDGAR", "restatement",
+                   summary=f"8-K Item 4.02: earlier financial statements can no longer be relied on ({f['filing_date']})",
+                   evidence=f["url"])
+            for f in r["filings"] if "4.02" in f["items"]]  # full-text hits can merely mention the item
+
+
+def recalls(since: date, until: date) -> list[dict]:
+    out = []
+    for product in ("drug", "device", "food"):
+        r = openfda_server.search_recalls(product, classification="Class I",
+                                          start_date=str(since), end_date=str(until), size=50)
+        for x in r["recalls"]:
+            units = int(m.group().replace(",", "")) if (m := re.search(r"[\d,]+", x["quantity"] or "")) else None
+            out.append(signal(x["firm"], "openFDA", "class_i_recall", size=units,
+                              summary=f"Class I {product} recall {x['recall_number']}: {(x['reason'] or '')[:160]}",
+                              evidence=x["recall_number"]))
+    return out
+
+
+def investigations(since: date, until: date) -> list[dict]:
+    # NHTSA records name the vehicle only in free text, so they stand alone rather than join a company.
+    return [signal(f"Vehicle: {r.get('subject')}", "NHTSA", "investigation",
+                   summary=f"{nhtsa_server.INVESTIGATION_TYPES.get(r.get('investigationType'), 'Investigation')} "
+                           f"{r.get('nhtsaId')} opened {r['openDate'][:10]}",
+                   evidence=r.get("nhtsaId"))
+            for r in nhtsa_server._investigations()
+            if str(since) <= (r.get("openDate") or "")[:10] <= str(until)]
+
+
+def complaint_spikes(since: date, until: date) -> list[dict]:
+    """Companies whose CFPB complaints rose against the same-length window just before."""
+    span = until - since
+    top = lambda lo, hi: {b["value"]: b["complaints"] for b in cfpb_server.complaint_stats(
+        date_received_min=str(lo), date_received_max=str(hi), top_n=50)["breakdowns"].get("company", [])}
+    now, before = top(since, until), top(since - span - timedelta(days=1), since - timedelta(days=1))
+    # A company missing from the earlier top 50 had at most the 50th count; using it understates the spike.
+    floor = min(before.values(), default=0)
+    out = []
+    for company, n in now.items():
+        prior = before.get(company, floor)
+        ratio = round(n / prior, 1) if prior else None
+        if n >= MIN_SPIKE_COMPLAINTS and ratio and ratio >= MIN_SPIKE_RATIO:
+            out.append(signal(company, "CFPB", "complaint_spike", size=n, momentum=ratio,
+                              summary=f"{n:,} CFPB complaints, {ratio}x the previous {span.days + 1} days",
+                              evidence=f"complaint_stats company={company!r} {since}..{until}"))
+    return out
+
+
+SOURCES = {"breaches": breaches, "restatements": restatements, "recalls": recalls,
+           "investigations": investigations, "complaint_spikes": complaint_spikes}
+
+
+# ---------- scoring ----------
+def score(signals: list[dict]) -> tuple[int, list[str]]:
+    """Severity + size + momentum + breadth, each with the reason it added points."""
+    reasons = []
+    sev = max(s["severity"] for s in signals)
+    reasons.append(f"severity {sev}/3 x10 = {sev * 10}")
+    total = sev * 10
+    if sizes := [s["size"] for s in signals if s["size"]]:
+        pts = round(5 * math.log10(max(sizes) + 1))
+        total += pts
+        reasons.append(f"size {max(sizes):,} -> {pts}")
+    if moms := [s["momentum"] for s in signals if s["momentum"]]:
+        pts = round(3 * min(max(moms), 6))
+        total += pts
+        reasons.append(f"momentum {max(moms)}x -> {pts}")
+    sources = {s["source"] for s in signals}
+    if len(sources) > 1:
+        pts = 10 * (len(sources) - 1)
+        total += pts
+        reasons.append(f"{len(sources)} sources -> {pts}")
+    return total, reasons
+
+
+def rank(signals: list[dict]) -> list[dict]:
+    groups: dict[str, list[dict]] = {}
+    for s in signals:
+        groups.setdefault(company_key(s["company"]), []).append(s)
+    leads = []
+    for sigs in groups.values():
+        total, reasons = score(sigs)
+        leads.append({"company": sigs[0]["company"], "score": total, "reasons": reasons,
+                      "sources": sorted({s["source"] for s in sigs}), "signals": sigs})
+    return sorted(leads, key=lambda l: l["score"], reverse=True)
+
+
+# ---------- run ----------
+def window(source: str, days: int, until: date) -> tuple[date, date]:
+    end = until - timedelta(days=LAG_DAYS.get(source, 0))
+    return end - timedelta(days=max(days, MIN_DAYS.get(source, 0)) - 1), end
+
+
+def run(days: int = 7, today: date | None = None) -> dict:
+    until = today or date.today()
+    since = until - timedelta(days=days - 1)
+    signals, errors = [], {}
+    with ThreadPoolExecutor(max_workers=len(SOURCES)) as pool:
+        futures = {name: pool.submit(fn, *window(name, days, until)) for name, fn in SOURCES.items()}
+        for name, f in futures.items():
+            try:
+                signals += f.result()
+            except Exception as e:  # one source down must not lose the others
+                errors[name] = f"{type(e).__name__}: {e}"
+    return {"since": str(since), "until": str(until), "signals": len(signals),
+            "errors": errors, "leads": rank(signals)}
+
+
+def markdown(report: dict, top: int = 25) -> str:
+    lines = [f"# Class action sweep {report['since']} to {report['until']}", "",
+             f"{report['signals']} signals, {len(report['leads'])} companies."]
+    if report["errors"]:
+        lines += ["", "**Sources that failed:** " + "; ".join(f"{k} ({v})" for k, v in report["errors"].items())]
+    lines += ["", "Signals are allegations, notices and filings, not findings of wrongdoing. "
+                  "Check CourtListener before treating a lead as unfiled.", ""]
+    for i, lead in enumerate(report["leads"][:top], 1):
+        lines.append(f"## {i}. {lead['company']} (score {lead['score']})")
+        lines.append(f"_{'; '.join(lead['reasons'])}_")
+        lines += [f"- {s['source']}: {s['summary']} [{s['evidence']}]" for s in lead["signals"]]
+        lines.append("")
+    return "\n".join(lines)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("--days", type=int, default=7)
+    days = p.parse_args().days
+    if not 1 <= days <= 90:
+        p.error("--days must be 1-90")
+    report = run(days)
+    REPORTS.mkdir(exist_ok=True)
+    stem = REPORTS / f"sweep-{report['until']}"
+    stem.with_suffix(".json").write_text(json.dumps(report, indent=1, default=str), encoding="utf-8")
+    stem.with_suffix(".md").write_text(markdown(report), encoding="utf-8")
+    print(f"{report['signals']} signals, {len(report['leads'])} companies -> {stem}.md")
+    for name, err in report["errors"].items():
+        print(f"  {name} failed: {err}")
+
+
+if __name__ == "__main__":
+    main()

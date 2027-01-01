@@ -6,3 +6,4 @@ __pycache__/
 .pytest_cache/
 
 cfpb_scraper.ipynb
+reports/
