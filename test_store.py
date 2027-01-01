@@ -59,7 +59,9 @@ def test_same_day_rerun_replaces_that_day(tmp_path):
     _run(db, _report("2026-12-30", _lead("Old", 5, "o1")))
     first = _run(db, _report("2026-12-31", _lead("Acme", 30, "e1")))
     again = _run(db, _report("2026-12-31", _lead("Acme", 30, "e1"), _lead("Beta", 20, "b1", suits=[{}])))
-    assert first["leads"][0]["is_new"] and not again["leads"][0]["is_new"]  # compared with the morning run
+    # compared with earlier days only, so the re-run rebuilds the same report
+    assert first["leads"][0]["is_new"] and again["leads"][0]["is_new"]
+    assert again["previous_run"] == "2026-12-30"
     with closing(sqlite3.connect(db)) as c:
         assert c.execute("SELECT run_date FROM runs ORDER BY 1").fetchall() == [("2026-12-30",), ("2026-12-31",)]
         assert c.execute("SELECT company_key, score, sued FROM leads WHERE run_date = '2026-12-31' ORDER BY 1"

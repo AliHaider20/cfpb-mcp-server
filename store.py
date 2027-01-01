@@ -27,16 +27,17 @@ def _connect(path) -> sqlite3.Connection:
 
 
 def annotate(path, report: dict, key) -> dict:
-    """Compare each lead with the runs already stored (a same-day re-run compares with that day's
-    earlier run): first_seen, is_new, previous_score (its score in the latest stored run, None if
-    absent there) and new_evidence. key: the sweep's company_key."""
-    keys = json.dumps([key(l["company"]) for l in report["leads"]])
+    """Compare each lead with runs from earlier days: first_seen, is_new, previous_score (its
+    score in the latest earlier run, None if absent there) and new_evidence. A same-day re-run
+    is ignored, so re-running a day rebuilds the same report. key: the sweep's company_key."""
+    keys, day = json.dumps([key(l["company"]) for l in report["leads"]]), report["until"]
     with closing(_connect(path)) as db:
-        last = db.execute("SELECT MAX(run_date) FROM runs").fetchone()[0]
+        last = db.execute("SELECT MAX(run_date) FROM runs WHERE run_date < ?", (day,)).fetchone()[0]
         seen = {k: (first, prev) for k, first, prev in db.execute(
             "SELECT company_key, MIN(run_date), MAX(CASE WHEN run_date = ? THEN score END)"
-            f" FROM leads WHERE {IN_KEYS} GROUP BY company_key", (last, keys))}
-        old = set(db.execute(f"SELECT company_key, evidence FROM signals WHERE {IN_KEYS}", (keys,)))
+            f" FROM leads WHERE run_date < ? AND {IN_KEYS} GROUP BY company_key", (last, day, keys))}
+        old = set(db.execute(f"SELECT company_key, evidence FROM signals WHERE run_date < ? AND {IN_KEYS}",
+                             (day, keys)))
     report["previous_run"] = last
     for lead in report["leads"]:
         k = key(lead["company"])
